@@ -8,6 +8,7 @@ UTF-8 decode raised UnicodeDecodeError, so each response became a
 plain "NonHTML content-type" item. HTTP header values are not UTF-8 (RFC 9110
 treats non-ASCII bytes as opaque), so they are decoded as latin-1.
 """
+import asyncio
 import sys
 from pathlib import Path
 from unittest.mock import Mock
@@ -32,6 +33,7 @@ LATIN1_HTML = 'text/html; charset=iso-8859-1; title="café"'.encode("latin-1")
 def spider(tmp_path, monkeypatch):
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
     crawler = get_crawler(HtmlSpider, {
+        "PARSER_PROCESSES": 0,
         "URL_QUEUE_TEMPLATE": str(tmp_path / "url_queue" / "crawler_{id:02d}"),
         "MANUAL_BULK_CRAWL_QUEUE_DIR": str(tmp_path / "manual"),
     })
@@ -58,7 +60,7 @@ def test_premise_strict_utf8_decode_fails_on_these_headers():
 
 @pytest.mark.parametrize("content_type", [LATIN1_CSV, SHIFT_JIS_TXT], ids=["latin1", "shift_jis"])
 def test_non_utf8_non_html_header_is_a_plain_non_html_failure(spider, content_type):
-    (item,) = list(spider.parse(response(content_type)))
+    (item,) = asyncio.run(spider.parse(response(content_type)))
 
     assert item["fail_reason"] == "NonHTML content-type"
     assert spider._domain_pending == {}
@@ -66,7 +68,7 @@ def test_non_utf8_non_html_header_is_a_plain_non_html_failure(spider, content_ty
 
 
 def test_non_utf8_bytes_in_an_html_header_still_parse_as_html(spider):
-    (item,) = list(spider.parse(response(LATIN1_HTML, body=HTML, cls=HtmlResponse)))
+    (item,) = asyncio.run(spider.parse(response(LATIN1_HTML, body=HTML, cls=HtmlResponse)))
 
     assert item["fail_reason"] is None
     assert item["title"] == "T"
@@ -84,6 +86,6 @@ def test_ascii_headers_classify_as_before(spider, content_type, fail_reason):
     cls = HtmlResponse if fail_reason is None else Response
     body = HTML if fail_reason is None else b"%PDF"
 
-    (item,) = list(spider.parse(response(content_type, body=body, cls=cls)))
+    (item,) = asyncio.run(spider.parse(response(content_type, body=body, cls=cls)))
 
     assert item["fail_reason"] == fail_reason
