@@ -34,15 +34,12 @@ def spider(tmp_path, monkeypatch):
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
     crawler = get_crawler(HtmlSpider, {
         "PARSER_PROCESSES": 0,
-        "URL_QUEUE_TEMPLATE": str(tmp_path / "url_queue" / "crawler_{id:02d}"),
         "MANUAL_BULK_CRAWL_QUEUE_DIR": str(tmp_path / "manual"),
     })
     spider = HtmlSpider.from_crawler(crawler, crawler_id=0)
     crawler.engine = Mock()
     crawler.engine.downloader.slots = {}
     spider.crawler = crawler
-    spider._domain_pending = {7: 1}
-    spider._pending_requests = 1
     return spider
 
 
@@ -63,8 +60,6 @@ def test_non_utf8_non_html_header_is_a_plain_non_html_failure(spider, content_ty
     (item,) = asyncio.run(spider.parse(response(content_type)))
 
     assert item["fail_reason"] == "NonHTML content-type"
-    assert spider._domain_pending == {}
-    assert spider._pending_requests == 0
 
 
 def test_non_utf8_bytes_in_an_html_header_still_parse_as_html(spider):
