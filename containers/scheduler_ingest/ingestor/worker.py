@@ -115,7 +115,7 @@ class Checkpoint:
 
 def run(kind):
     import argparse
-    from .main import _load_inline_ranker, _load_trap_filter, _inline_score_timeout_sec, _inline_score_batch_size
+    from .main import _load_inline_scorers, _load_trap_filter, _inline_score_timeout_sec, _inline_score_batch_size
     from ..discovery_ingestor.service import DiscoveryIngestor
     from ..content_ingestor.service import ContentIngestor
 
@@ -155,8 +155,12 @@ def run(kind):
                                connect_args={"keepalives": 1, "keepalives_idle": 30,
                                              "keepalives_interval": 5, "keepalives_count": 5})
         is_discovery = kind == "discovery_ingestor"
+        v1, v2, rescore, min_dlogit = _load_inline_scorers(raw) if is_discovery else (None, None, False, 0.1)
         db = IngestDB(sessionmaker(bind=engine, autoflush=False, future=True),
-                      inline_ranker=_load_inline_ranker(raw) if is_discovery else None,
+                      inline_ranker=v1,
+                      mgl_v2_ranker=v2,
+                      rescore_existing=rescore,
+                      score_change_min_dlogit=min_dlogit,
                       inline_score_timeout_sec=_inline_score_timeout_sec(raw),
                       inline_score_batch_size=_inline_score_batch_size(raw))
         writer = ShardWriter(db, args.worker_id, shards_per_worker, lock_dir, is_discovery)
