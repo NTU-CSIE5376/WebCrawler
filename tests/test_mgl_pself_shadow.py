@@ -202,7 +202,11 @@ class ServiceShadowTest(unittest.TestCase):
         self.assertTrue(any("mgl_shadow" in line for line in logs))
         self.assertEqual(shadow.recs[0]["discovered_from"], "https://a.com/")
         self.assertEqual(shadow.recs[3]["discovery_source_type"], 1)
-        self.assertIn("discovered_from", sql[0])
+        # the locking claim query returns the parent columns the MGL features need
+        claim = [q for q in sql if "FOR UPDATE" in q]
+        self.assertTrue(claim)
+        self.assertIn("discovered_from", claim[-1])
+        self.assertIn("discovery_source_type", claim[-1])
 
     def test_shadow_failure_does_not_break_batch(self):
         n, written, logs, _ = self._run(_Shadow(fail=True))
