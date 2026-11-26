@@ -13,7 +13,7 @@ from libs.config.loader import load_yaml, require
 from libs.obslog import configure as configure_logging
 from libs.scoring.golden_discovery_runtime import GoldenDiscoveryRuntimeScorer
 from libs.scoring.golden_discovery_runtime_v2 import GoldenDiscoveryRuntimeScorerV2
-from libs.scoring.mgl_pself_runtime import MglPselfScorer
+from libs.scoring.mgl_pself_v2_runtime import load_mgl_scorer
 
 from .service import GoldenDiscoveryRankerConfig, GoldenDiscoveryRankerService
 
@@ -34,6 +34,11 @@ def _env_bool(name: str, default: bool) -> bool:
 def _env_int(name: str, default: int) -> int:
     value = os.environ.get(name)
     return int(value) if value not in (None, "") else default
+
+
+def _env_float(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    return float(value) if value not in (None, "") else default
 
 
 def _env_str(name: str, default: str) -> str:
@@ -62,11 +67,12 @@ def load_mgl(scorer_raw: dict[str, Any], worker_id: int):
     failed: dict[str, str] = {}
     if shadow_on or live_on:
         try:
-            mgl = MglPselfScorer.load(path)
+            mgl = load_mgl_scorer(path)
         except Exception as e:
             failed = {"reason": "artifact_load_failed", "artifact_path": path, "error": str(e)}
     loaded = {"artifact_path": path, "model_name": mgl.metadata.get("model_name"),
-              "score_version": mgl.metadata.get("score_version")} if mgl is not None else {}
+              "score_version": mgl.metadata.get("score_version"),
+              "feature_version": str(getattr(mgl, "feature_version", 1))} if mgl is not None else {}
     for kind, on in (("mgl_shadow", shadow_on), ("mgl_live", live_on)):
         if not on:
             _log(kind, False, reason="config")
@@ -179,6 +185,18 @@ def main() -> None:
             f"{ENV_PREFIX}_STATEMENT_TIMEOUT_SEC",
             int(scorer_raw.get("statement_timeout_sec", 30)),
         ),
+        rescore_before=_env_str(f"{ENV_PREFIX}_RESCORE_BEFORE", str(scorer_raw.get("rescore_before") or "")) or None,
+        score_change_min_dlogit=_env_float(
+            f"{ENV_PREFIX}_SCORE_CHANGE_MIN_DLOGIT",
+            float(scorer_raw.get("score_change_min_dlogit", 0.0)),
+        ),
+    )
+    logger.info(
+        f"{SERVICE_NAME}.rescore_gate",
+        extra={"event": f"{SERVICE_NAME}.rescore_gate", "worker_id": worker_id,
+               "mode": ("before" if cfg.rescore_before else "ttl" if cfg.rescore_ttl_days > 0 else "unscored_only"),
+               "rescore_before": cfg.rescore_before, "rescore_ttl_days": cfg.rescore_ttl_days,
+               "min_age_days": cfg.min_age_days, "score_change_min_dlogit": cfg.score_change_min_dlogit},
     )
 
     mgl_scorer, mgl_live = load_mgl(scorer_raw, worker_id)

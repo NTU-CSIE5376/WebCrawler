@@ -12,6 +12,7 @@ from psycopg2.extras import execute_values
 from sqlalchemy.orm import sessionmaker
 
 from libs.scoring.golden_discovery_runtime import GoldenDiscoveryRuntimeScorer
+from libs.scoring.score_update import should_write
 
 
 logger = logging.getLogger("golden_discovery_ranker_v1")
@@ -49,6 +50,15 @@ class GoldenDiscoveryRankerConfig:
     #     inline score until they age in. 0 disables the gate.
     rescore_ttl_days: int = 5
     min_age_days: int = 3
+    #   rescore_before: one-shot backfill cutoff (ISO timestamp, e.g. the MGL v2
+    #     switch time). When set it replaces the TTL clause: re-pick never-scored
+    #     rows or rows scored before this instant, so each row is rescored once
+    #     and then drops out. None = use rescore_ttl_days.
+    rescore_before: Optional[str] = None
+    #   score_change_min_dlogit: keep the stored url_score when the new score is
+    #     within this many log-odds of it (only url_score_updated_at advances, so
+    #     the offerer's url_score index entry is not rewritten). 0 = always write.
+    score_change_min_dlogit: float = 0.0
     # Per SQL statement, local to the scoring transaction.
     statement_timeout_sec: int = 30
 
@@ -156,7 +166,11 @@ class GoldenDiscoveryRankerService:
             AND {MANUAL_PRIORITY_EXCLUDED}
         """
         gate_params = [self.cfg.min_age_days]
-        if self.cfg.rescore_ttl_days > 0:
+        if self.cfg.rescore_before:
+            gates += """ AND (u.url_score_updated_at IS NULL
+                OR u.url_score_updated_at < %s::timestamptz)"""
+            gate_params.append(self.cfg.rescore_before)
+        elif self.cfg.rescore_ttl_days > 0:
             gates += """ AND (u.url_score_updated_at IS NULL
                 OR u.url_score_updated_at < NOW() - make_interval(days => %s))"""
             gate_params.append(self.cfg.rescore_ttl_days)
@@ -191,7 +205,8 @@ class GoldenDiscoveryRankerService:
         cur.execute(
             f"""
             SELECT u.url, u.inlink_count_approx, u.inlink_count_external, u.anchor_text,
-                   u.discovery_source_type, u.discovered_from
+                   u.discovery_source_type, u.discovered_from,
+                   u.url_score, u.url_score_updated_at IS NOT NULL
             FROM {table} u
             JOIN domain_state d ON d.domain_id = u.domain_id
             WHERE {gates}
@@ -222,7 +237,8 @@ class GoldenDiscoveryRankerService:
                     cur.execute(
                         f"""
                         SELECT url, inlink_count_approx, inlink_count_external, anchor_text,
-                               discovery_source_type, discovered_from
+                               discovery_source_type, discovered_from,
+                               url_score, url_score_updated_at IS NOT NULL
                         FROM {table}
                         WHERE should_crawl = TRUE
                           AND url_score_updated_at IS NULL
@@ -246,25 +262,47 @@ class GoldenDiscoveryRankerService:
                     # skips v2, and a failed live batch would just fail again.
                     if self.shadow_scorer is not None and not self.mgl_live:
                         self._log_shadow(shard_id, fetched, scores)
-                rows = list(zip(urls, scores))
+                rows, touch = [], []
+                for row, score in zip(fetched, scores):
+                    old = row[6] if len(row) > 6 else None
+                    old_scored = bool(row[7]) if len(row) > 7 else False
+                    if should_write(old, old_scored, score, self.cfg.score_change_min_dlogit):
+                        rows.append((row[0], score))
+                    else:
+                        touch.append((row[0],))
 
                 # Keep score history compact: the ranker refreshes
                 # current.url_score in place and uses url_score_updated_at as
                 # the only completion bit.
-                execute_values(
-                    cur,
-                    f"""
-                    UPDATE {table} AS u
-                    SET
-                        url_score = v.score::double precision,
-                        url_score_updated_at = CURRENT_TIMESTAMP
-                    FROM (VALUES %s) AS v(url, score)
-                    WHERE u.url = v.url
-                    """,
-                    rows,
-                    page_size=len(rows),
-                )
-                scored = len(rows)
+                if rows:
+                    execute_values(
+                        cur,
+                        f"""
+                        UPDATE {table} AS u
+                        SET
+                            url_score = v.score::double precision,
+                            url_score_updated_at = CURRENT_TIMESTAMP
+                        FROM (VALUES %s) AS v(url, score)
+                        WHERE u.url = v.url
+                        """,
+                        rows,
+                        page_size=len(rows),
+                    )
+                # Score barely moved: advance only the completion bit, leave
+                # url_score (and its offerer index entry) untouched.
+                if touch:
+                    execute_values(
+                        cur,
+                        f"""
+                        UPDATE {table} AS u
+                        SET url_score_updated_at = CURRENT_TIMESTAMP
+                        FROM (VALUES %s) AS v(url)
+                        WHERE u.url = v.url
+                        """,
+                        touch,
+                        page_size=len(touch),
+                    )
+                scored = len(rows) + len(touch)
 
         logger.info(
             "golden_discovery_ranker_v1.score_batch",
@@ -273,6 +311,8 @@ class GoldenDiscoveryRankerService:
                 "worker_id": self.cfg.worker_id,
                 "shard_id": shard_id,
                 "scored_urls": scored,
+                "score_writes": len(rows),
+                "score_unchanged": len(touch),
                 "duration_s": round(time.monotonic() - started, 3),
                 "query_variant": "bounded_claim_once_v2",
                 "model": model,
