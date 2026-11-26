@@ -51,9 +51,10 @@ def test_scorer_starts_approved_model_without_private_model_overrides(monkeypatc
     monkeypatch.setattr(main.GoldenDiscoveryRuntimeScorerV2, "load", load_v2)
 
     class Service:
-        def __init__(self, *, cfg, Session, scorer):
+        def __init__(self, *, cfg, Session, scorer, shadow_scorer=None, mgl_live=False):
             loaded["config"] = cfg
             loaded["scorer"] = scorer
+            loaded["mgl"] = (shadow_scorer, mgl_live)
 
         def run_once(self):
             loaded["ran"] = True
@@ -66,6 +67,10 @@ def test_scorer_starts_approved_model_without_private_model_overrides(monkeypatc
 
     assert loaded["v2"] == "/app/artifacts/golden_discovery_ranker_v2.joblib"
     assert loaded["v1"] == "/app/artifacts/golden_discovery_ranker_v1.joblib"
+    # the approved control.yaml keeps MGL (v1 and v2) off and the v2 rescore gates at their defaults
+    assert loaded["mgl"] == (None, False)
+    assert loaded["config"].rescore_before is None
+    assert loaded["config"].score_change_min_dlogit == 0.0
     assert loaded["fallback"] is v1.score_many
     assert loaded["scorer"] is v2
     assert loaded["config"].num_workers == 16
