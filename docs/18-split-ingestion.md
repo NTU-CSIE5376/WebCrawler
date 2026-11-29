@@ -40,11 +40,18 @@ its target, discovery skips the row and logs counts in
 `ingest.discovery_write_skipped`. Only successful inserts create an initial
 history snapshot. Content retains its fetch-result UPSERT, and background
 scoring remains in place.
+Ordinary discovery updates merge counters, anchor text, and parent metadata.
+Only crawler-assigned channel priority updates include the score columns.
 
 `DiscoveryDatabase` and `ContentDatabase` live with their workers. Each owns its
 SQL and inherits connection pooling and transaction handling from
 `IngestionDatabase`. Each implements `write_shard()` for its SQL and
 `statement_stage()` for its timing labels. Each worker process opens its own pool.
+
+The discovery worker defaults to 8,192 keys per Yugabyte UPDATE join batch.
+Set `discovery_ingestor.database.yb_bnl_batch_size` in `ingest.yaml` to override it
+or use `null` to inherit the database setting. The override expires when the
+discovery transaction commits or rolls back.
 
 Both workers acquire the same per-shard POSIX file lock around the database
 transaction and commit. This prevents the new workers from writing the same

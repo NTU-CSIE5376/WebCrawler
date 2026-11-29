@@ -59,10 +59,15 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
         inline_score_batch_size: int = 5000,
         *,
         dsn: str | None = None,
+        yb_bnl_batch_size: int | None = None,
         mgl_v2_ranker=None,
         rescore_existing: bool = False,
         score_change_min_dlogit: float = 0.1,
     ):
+        if yb_bnl_batch_size is not None and (
+            type(yb_bnl_batch_size) is not int or not 1 <= yb_bnl_batch_size <= 2**31 - 1
+        ):
+            raise ValueError("yb_bnl_batch_size must be a positive 32-bit integer or null")
         super().__init__(Session, dsn=dsn)
         self.inline_ranker = inline_ranker
         self.mgl_v2_ranker = mgl_v2_ranker
@@ -74,6 +79,7 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
         self._mgl_lock = Lock()
         self.inline_score_timeout_sec = inline_score_timeout_sec
         self.inline_score_batch_size = max(1, inline_score_batch_size)
+        self.yb_bnl_batch_size = yb_bnl_batch_size
         self._frozen_cache: dict[int, tuple[bool, float]] = {}
 
     def statement_stage(self, prefix: str) -> str:
@@ -358,6 +364,8 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
         priority_at = datetime.now(timezone.utc)
         insert_rows = []
         update_rows = []
+        priority_rows = []
+        rescore_rows = []
         for _, rec in unique_items:
             url = rec["url"]
             priority = rec.get("url_priority")
@@ -365,29 +373,34 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
                 url_score, url_score_at = float(priority), priority_at
                 source = int(rec.get("source", SOURCE_YOUTUBE_CHANNEL))
             else:
-                scored = url in score_by_url or url in rescore_by_url
-                url_score = float(score_by_url.get(url, rescore_by_url.get(url, 0.0)))
+                scored = url in score_by_url
+                url_score = float(score_by_url.get(url, 0.0))
                 url_score_at = score_updated_at if scored else None
                 source = SOURCE_NATURAL
-            link_values = (
-                url_score,
-                url_score_at,
+            metadata = (
                 rec.get("discovered_from"),
                 int(rec.get("discovery_source_type", 0)),
                 rec.get("parent_page_score"),
                 int(rec.get("inlink_count_approx", 0)),
                 int(rec.get("inlink_count_external", 0)),
                 rec.get("anchor_text") or None,
-                source,
             )
             if url in existing_before:
-                update_rows.append((url, *link_values))
+                if source == SOURCE_YOUTUBE_CHANNEL:
+                    priority_rows.append((url, *metadata, url_score, url_score_at, source))
+                elif url in rescore_by_url:
+                    rescore_rows.append((url, *metadata, rescore_by_url[url], score_updated_at))
+                else:
+                    update_rows.append((url, *metadata))
             else:
                 insert_rows.append((
                     url,
                     int(rec["domain_id"]),
                     float(rec.get("domain_score", 0.0)),
-                    *link_values,
+                    url_score,
+                    url_score_at,
+                    *metadata,
+                    source,
                 ))
 
         inserted_set = set()
@@ -410,8 +423,20 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
             inserted_set = {row[0] for row in returned}
 
         missing_updates = 0
-        if update_rows:
-            missing_updates = len(update_rows) - self._update_discoveries(cur, tcur, update_rows)
+        if update_rows or priority_rows or rescore_rows:
+            if self.yb_bnl_batch_size is not None:
+                cur.execute("SET LOCAL yb_bnl_batch_size = %s", (self.yb_bnl_batch_size,))
+            if update_rows:
+                missing_updates += len(update_rows) - self._update_discoveries(cur, tcur, update_rows)
+            if priority_rows:
+                missing_updates += len(priority_rows) - self._update_discoveries(
+                    cur, tcur, priority_rows, update_priority=True,
+                )
+
+            if rescore_rows:
+                missing_updates += len(rescore_rows) - self._update_discoveries(
+                    cur, tcur, rescore_rows, update_rescore=True,
+                )
 
         history_rows = [r for r in insert_rows if r[0] in inserted_set]
         if history_rows:
@@ -446,7 +471,9 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
         return results
 
     @staticmethod
-    def _update_discoveries(cur, table: str, rows: list[tuple]) -> int:
+    def _update_discoveries(
+        cur, table: str, rows: list[tuple], *, update_priority: bool = False, update_rescore: bool = False,
+    ) -> int:
         # New parent wins only when it has a strictly higher score; a NULL
         # (unknown) score ranks below any real score.
         pref = (
@@ -454,21 +481,39 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
             "(current_url.parent_page_score IS NULL OR "
             "incoming.parent_page_score > current_url.parent_page_score)"
         )
-        # A crawler-assigned priority may raise an existing natural or YouTube
-        # channel row (e.g. once the channel's subscriber count is known) but
-        # never touches inject-managed rows (golden / pageview / patrol) and
-        # never lowers a score. Natural records carry source 0, so they never
-        # match and leave url_score to the ranker as before.
-        prio = (
-            f"incoming.source = {SOURCE_YOUTUBE_CHANNEL} AND "
-            f"current_url.source IN ({SOURCE_NATURAL}, {SOURCE_YOUTUBE_CHANNEL}) AND "
-            "incoming.url_score > COALESCE(current_url.url_score, 0)"
-        )
-        rescore = (
-            f"incoming.source = {SOURCE_NATURAL} AND incoming.url_score_updated_at IS NOT NULL AND "
-            f"current_url.source = {SOURCE_NATURAL} AND COALESCE(current_url.url_score, 0) <= 1.0 AND "
-            "current_url.should_crawl IS NOT FALSE"
-        )
+        columns = ("url, discovered_from, discovery_source_type, parent_page_score, "
+                   "inlink_count_approx, inlink_count_external, anchor_text")
+        # An all-NULL VALUES column otherwise defaults to text.
+        values = "%s, %s, %s, %s::double precision, %s, %s, %s"
+        score_assignments = ""
+        if update_priority:
+            # Channel discoveries can raise a natural or channel score. Scores
+            # set by injectors and higher existing scores are preserved.
+            prio = (
+                f"current_url.source IN ({SOURCE_NATURAL}, {SOURCE_YOUTUBE_CHANNEL}) AND "
+                "incoming.url_score > COALESCE(current_url.url_score, 0)"
+            )
+            score_assignments = f""",
+                url_score = CASE WHEN {prio}
+                  THEN incoming.url_score ELSE current_url.url_score END,
+                url_score_updated_at = CASE WHEN {prio}
+                  THEN incoming.url_score_updated_at ELSE current_url.url_score_updated_at END,
+                source = CASE WHEN {prio}
+                  THEN incoming.source ELSE current_url.source END"""
+            columns += ", url_score, url_score_updated_at, source"
+            values += ", %s::double precision, %s::timestamptz, %s"
+        elif update_rescore:
+            valid = (
+                f"current_url.source = {SOURCE_NATURAL} AND "
+                "COALESCE(current_url.url_score, 0) <= 1.0 AND current_url.should_crawl IS NOT FALSE"
+            )
+            score_assignments = f""",
+                url_score = CASE WHEN {valid}
+                  THEN incoming.url_score ELSE current_url.url_score END,
+                url_score_updated_at = CASE WHEN {valid}
+                  THEN incoming.url_score_updated_at ELSE current_url.url_score_updated_at END"""
+            columns += ", url_score, url_score_updated_at"
+            values += ", %s::double precision, %s::timestamptz"
         execute_values(
             cur,
             f"""
@@ -481,21 +526,12 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
                 discovery_source_type = CASE WHEN {pref}
                   THEN incoming.discovery_source_type ELSE current_url.discovery_source_type END,
                 parent_page_score = CASE WHEN {pref}
-                  THEN incoming.parent_page_score ELSE current_url.parent_page_score END,
-                url_score = CASE WHEN {prio} OR ({rescore})
-                  THEN incoming.url_score ELSE current_url.url_score END,
-                url_score_updated_at = CASE WHEN {prio} OR ({rescore})
-                  THEN incoming.url_score_updated_at ELSE current_url.url_score_updated_at END,
-                source = CASE WHEN {prio}
-                  THEN incoming.source ELSE current_url.source END
-            FROM (VALUES %s) AS incoming
-                 (url, url_score, url_score_updated_at, discovered_from, discovery_source_type,
-                  parent_page_score, inlink_count_approx, inlink_count_external, anchor_text, source)
+                  THEN incoming.parent_page_score ELSE current_url.parent_page_score END{score_assignments}
+            FROM (VALUES %s) AS incoming ({columns})
             WHERE current_url.url = incoming.url
             """,
             rows,
-            # An all-NULL VALUES column otherwise defaults to text.
-            template="(%s, %s::double precision, %s::timestamptz, %s, %s, %s::double precision, %s, %s, %s, %s)",
+            template=f"({values})",
             page_size=len(rows),
         )
         return cur.rowcount

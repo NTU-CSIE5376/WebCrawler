@@ -678,7 +678,8 @@ class GoldenDiscoveryIngestInlineScoringTest(unittest.TestCase):
         update_sql, update_rows, _, update_fetch = execute_values_calls[1]
         self.assertFalse(update_fetch)
         self.assertIn("UPDATE url_state_current_003", update_sql)
-        self.assertEqual(update_rows[0][:3], ("https://example.com/b", 0.0, None))
+        self.assertEqual(update_rows[0][:2], ("https://example.com/b", "https://example.com/"))
+        self.assertNotIn("url_score", update_sql)
 
         history_sql, history_rows, _, history_fetch = execute_values_calls[2]
         self.assertFalse(history_fetch)
