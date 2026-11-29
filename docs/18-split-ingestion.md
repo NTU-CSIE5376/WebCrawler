@@ -34,7 +34,17 @@ result precedes its discovery, the result INSERT initializes natural source
 and score defaults; new router records also supply the domain score. Existing
 scores/source are not overwritten. Discovery metadata becomes eventually
 consistent, and intermediate discovery history snapshots may be fewer after
-aggregation. UPSERT semantics and background scoring remain in place.
+aggregation. Discovery runs an existence lookup and sends new URLs to INSERT
+and known URLs to UPDATE. If an insert conflicts or an update no longer finds
+its target, discovery skips the row and logs counts in
+`ingest.discovery_write_skipped`. Only successful inserts create an initial
+history snapshot. Content retains its fetch-result UPSERT, and background
+scoring remains in place.
+
+`DiscoveryDatabase` and `ContentDatabase` live with their workers. Each owns its
+SQL and inherits connection pooling and transaction handling from
+`IngestionDatabase`. Each implements `write_shard()` for its SQL and
+`statement_stage()` for its timing labels. Each worker process opens its own pool.
 
 Both workers acquire the same per-shard POSIX file lock around the database
 transaction and commit. This prevents the new workers from writing the same
@@ -43,7 +53,8 @@ on the same shared filesystem/lock directory. This is not a distributed lock
 for separate hosts with independent filesystems. Offerers, scorers, injectors,
 and other database writers continue to use database concurrency control.
 `ingest.shard_write` records lock wait and statement wall times for lookups,
-UPSERT, history, other SQL, optional inline scoring and commit, without logging SQL values.
+discovery inserts and updates, content UPSERT, history, other SQL, optional
+inline scoring, and commit. It omits SQL values.
 
 ## Checkpoints and failure behavior
 
@@ -71,7 +82,8 @@ Recovery remains **at least once**, as in the old folder pipeline: restarting
 from the last durable checkpoint can replay already committed batches from an
 unfinished interval and increment counters again. The maximum-age flush bounds
 this interval during normal operation; it does not make additive writes exactly
-once. Commit-acknowledgment failures are not automatically retried by IngestDB.
+once. `IngestionDatabase` does not automatically retry a failed commit
+acknowledgment.
 
 ## Rollout and rollback
 

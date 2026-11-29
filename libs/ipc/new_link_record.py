@@ -3,7 +3,7 @@
 Both the scheduler_ingest `router` and the `sitemap_patroller / patrol`
 worker write records of this shape into
 `/data/ipc/crawl_result/ingestor_{NN}/{YYYYMMDD}/{HHMM}/*.jsonl`. The
-ingestor consumes them through the same `_bulk_links` path regardless of
+ingestor consumes them through the same discovery write path regardless of
 who wrote them; if the schema drifts between writers, the ingestor will
 silently misread fields.
 
@@ -51,7 +51,7 @@ def build_new_link_record(
     url_priority: Optional[float] = None,
     source: int = SOURCE_NATURAL,
 ) -> dict:
-    """Return the JSON-serializable dict the ingestor's `_bulk_links` expects.
+    """Return the JSON-serializable dict the discovery ingestor expects.
 
     Keep field names exactly as the ingestor reads them — adding a field here
     that the ingestor does not `.get(...)` is fine (it gets ignored), but

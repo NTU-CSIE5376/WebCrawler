@@ -10,7 +10,6 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from containers.scheduler_ingest.ingestor.libs.db_ops import IngestDB
 from containers.scheduler_ingest.ingestor.discovery_ingestor.service import DiscoveryIngestor
 from containers.scheduler_ingest.ingestor.content_ingestor.service import ContentIngestor
 from containers.scheduler_ingest.tests.helpers.parquet_records import write_records

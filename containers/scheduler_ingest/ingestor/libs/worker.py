@@ -9,15 +9,11 @@ from pathlib import Path
 import signal
 import time
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-
 from libs.config.loader import load_yaml, require
 from libs.ipc.folder_reader import FolderReader, Progress
 from libs.ipc.jsonio import atomic_write_json
 from libs.obslog import configure
 from libs.stats.delta_writer import StatsDeltaWriter
-from .db_ops import IngestDB
 
 LOGGER = logging.getLogger("ingestor")
 
@@ -113,9 +109,9 @@ class Checkpoint:
                 atomic_write_json(str(self.legacy_path), {"date": mark[0], "time": mark[1]})
 
 
-def run(kind, service_factory):
+def run(kind, service_factory, database_factory):
     import argparse
-    from .config import _load_inline_scorers, _load_trap_filter, _inline_score_timeout_sec, _inline_score_batch_size
+    from .config import _load_trap_filter
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
@@ -148,19 +144,8 @@ def run(kind, service_factory):
                                 fmt(require(raw[peer_kind], "progress_template")))
         reader = FolderReader(fmt(require(settings, "result_dir_template")), checkpoint.progress,
                               int(settings.get("interval_minutes", 10)))
-        engine = create_engine(str(require(raw["postgres"], "dsn")), pool_pre_ping=True,
-                               pool_recycle=1800, pool_size=1, max_overflow=0,
-                               connect_args={"keepalives": 1, "keepalives_idle": 30,
-                                             "keepalives_interval": 5, "keepalives_count": 5})
         is_discovery = kind == "discovery_ingestor"
-        v1, v2, rescore, min_dlogit = _load_inline_scorers(raw) if is_discovery else (None, None, False, 0.1)
-        db = IngestDB(sessionmaker(bind=engine, autoflush=False, future=True),
-                      inline_ranker=v1,
-                      mgl_v2_ranker=v2,
-                      rescore_existing=rescore,
-                      score_change_min_dlogit=min_dlogit,
-                      inline_score_timeout_sec=_inline_score_timeout_sec(raw),
-                      inline_score_batch_size=_inline_score_batch_size(raw))
+        db = database_factory(str(require(raw["postgres"], "dsn")), raw)
         writer = ShardWriter(db, args.worker_id, shards_per_worker, lock_dir, is_discovery)
         kwargs = dict(db=writer, stats=StatsDeltaWriter(require(settings, "stats_dir")),
                       checkpoint=checkpoint, max_buffer_bytes=int(settings.get("max_buffer_mib", 2048 if is_discovery else 64)) * 1024**2)
@@ -190,4 +175,4 @@ def run(kind, service_factory):
                 if is_discovery and service.trap_filter is not None:
                     service.trap_filter.close()
             finally:
-                engine.dispose()
+                db.close()

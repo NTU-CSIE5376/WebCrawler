@@ -8,7 +8,8 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import sessionmaker
 
-from containers.scheduler_ingest.ingestor.libs.db_ops import IngestDB
+from containers.scheduler_ingest.ingestor.libs.database import IngestionDatabase
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
 from containers.scheduler_ingest.ingestor.discovery_ingestor.service import DiscoveryIngestor
 from containers.scheduler_ingest.tests.helpers.parquet_records import write_records
 from containers.scheduler_ingest.ingestor.libs.worker import Checkpoint, ShardWriter
@@ -48,9 +49,9 @@ def transaction_db(tmp_path, monkeypatch):
         conn.execute(text("CREATE TABLE tally (value INTEGER NOT NULL)"))
         conn.execute(text("INSERT INTO tally VALUES (0)"))
     sleep = MagicMock()
-    monkeypatch.setattr(IngestDB._execute_batch.retry, "sleep", sleep)
-    monkeypatch.setattr(IngestDB._process_batch_once.retry, "sleep", sleep)
-    db = IngestDB(sessionmaker(bind=engine, autoflush=False))
+    monkeypatch.setattr(IngestionDatabase._execute_batch.retry, "sleep", sleep)
+    monkeypatch.setattr(IngestionDatabase._process_batch_once.retry, "sleep", sleep)
+    db = DiscoveryDatabase(sessionmaker(bind=engine, autoflush=False))
     invalidations = []
     event.listen(engine, "invalidate", lambda *args: invalidations.append(args))
     yield db, engine, sleep, invalidations
@@ -85,7 +86,7 @@ def test_disconnect_retries_entire_transaction_and_discards_connection(transacti
             raise error
         return [(idx, True) for idx, rec in items]
 
-    db._bulk_links = bulk
+    db.write_shard = bulk
     assert db.process_batch([link(1), link(2)]) == [True, True]
     assert calls == [1, 2, 1, 2]
     assert connections[0] is connections[1]
@@ -106,7 +107,7 @@ def test_checkout_disconnect_gets_a_fresh_session(transaction_db):
             raise OperationalError(None, None, psycopg2.OperationalError("connection refused"))
 
     event.listen(engine, "checkout", checkout)
-    db._bulk_links = lambda cur, shard, items: [(idx, True) for idx, rec in items]
+    db.write_shard = lambda cur, shard, items: [(idx, True) for idx, rec in items]
     assert db.process_batch([link()]) == [True]
     assert len(checkouts) == 2
     sleep.assert_called_once_with(0.2)
@@ -122,7 +123,7 @@ def test_exhaustion_is_bounded_and_preserves_original_error(transaction_db):
         cur.execute("UPDATE tally SET value=value+1")
         raise error
 
-    db._bulk_links = bulk
+    db.write_shard = bulk
     with pytest.raises(psycopg2.InterfaceError) as caught:
         db.process_batch([link()])
     assert caught.value is error
@@ -140,7 +141,7 @@ def test_exhaustion_is_bounded_and_preserves_original_error(transaction_db):
 def test_non_retryable_errors_are_not_retried(transaction_db, error):
     db, engine, sleep, invalidations = transaction_db
     bulk = MagicMock(side_effect=error)
-    db._bulk_links = bulk
+    db.write_shard = bulk
     with pytest.raises(type(error)) as caught:
         db.process_batch([link()])
     assert caught.value is error
@@ -165,7 +166,7 @@ def test_confirmed_abort_retries_entire_transaction_after_rollback(transaction_d
             raise error
         return [(idx, True) for idx, _ in items]
 
-    db._bulk_links = bulk
+    db.write_shard = bulk
     assert db.process_batch([link(1), link(2)]) == [True, True]
     assert calls == [1, 2, 1, 2]
     assert value(engine) == 2  # No duplicated increments from the failed attempt.
@@ -185,7 +186,7 @@ def test_confirmed_abort_exhaustion_rolls_back_and_stays_bounded(transaction_db,
         cur.execute("UPDATE tally SET value=value+1")
         raise error
 
-    db._bulk_links = bulk
+    db.write_shard = bulk
     with pytest.raises(StateError) as caught:
         db.process_batch([link()])
     assert caught.value is error
@@ -215,7 +216,7 @@ def test_explicit_commit_abort_can_retry_without_replaying_a_success(transaction
             raise StateError(code)
         return original_commit(connection)
 
-    db._bulk_links = bulk
+    db.write_shard = bulk
     monkeypatch.setattr(engine.dialect, "do_commit", commit)
     assert db.process_batch([link()]) == [True]
     assert len(commits) == 2
@@ -238,7 +239,7 @@ def test_lost_commit_acknowledgment_never_replays_additive_writes(transaction_db
         original_commit(connection)
         raise psycopg2.OperationalError("server closed the connection unexpectedly")
 
-    db._bulk_links = bulk
+    db.write_shard = bulk
     monkeypatch.setattr(engine.dialect, "do_commit", lost_ack)
     with pytest.raises((OperationalError, psycopg2.OperationalError)):
         db.process_batch([link()])
@@ -249,10 +250,10 @@ def test_lost_commit_acknowledgment_never_replays_additive_writes(transaction_db
 
 def test_unknown_transaction_status_is_not_retried(transaction_db):
     db, engine, sleep, invalidations = transaction_db
-    db._bulk_links = MagicMock(side_effect=StateError("08007"))
+    db.write_shard = MagicMock(side_effect=StateError("08007"))
     with pytest.raises(StateError):
         db.process_batch([link()])
-    db._bulk_links.assert_called_once()
+    db.write_shard.assert_called_once()
     sleep.assert_not_called()
 
 
@@ -267,7 +268,7 @@ def test_service_counts_recovered_records_only_once(transaction_db, tmp_path):
             raise psycopg2.InterfaceError("connection already closed")
         return [(idx, True) for idx, rec in items]
 
-    db._bulk_links = bulk
+    db.write_shard = bulk
     folder = tmp_path / "folder"
     folder.mkdir()
     write_records(folder, [link()])
@@ -284,8 +285,8 @@ def test_service_counts_recovered_records_only_once(transaction_db, tmp_path):
 
 
 def test_decorator_preserves_method_metadata():
-    assert IngestDB._execute_batch.__name__ == "_execute_batch"
-    assert IngestDB._execute_batch.__wrapped__.__name__ == "_execute_batch"
+    assert IngestionDatabase._execute_batch.__name__ == "_execute_batch"
+    assert IngestionDatabase._execute_batch.__wrapped__.__name__ == "_execute_batch"
 
 
 DUPLICATE_RPC = (
@@ -313,7 +314,7 @@ def test_duplicate_rpc_rolls_back_partial_writes_before_full_retry(transaction_d
         assert value(engine) == 0  # Rollback happened before sleeping/retrying.
 
     sleep.side_effect = after_rollback
-    db._bulk_links = bulk
+    db.write_shard = bulk
     assert db.process_batch([link(1), link(2)]) == [True, True]
     assert calls == [1, 2, 1, 2]
     assert value(engine) == 2
@@ -331,7 +332,7 @@ def test_duplicate_rpc_exhaustion_stops_without_committing(transaction_db):
         cur.execute("UPDATE tally SET value=value+1")
         raise error
 
-    db._bulk_links = bulk
+    db.write_shard = bulk
     with pytest.raises(StateError) as caught:
         db.process_batch([link()])
     assert caught.value is error
@@ -349,10 +350,10 @@ def test_duplicate_rpc_exhaustion_stops_without_committing(transaction_db):
 ])
 def test_duplicate_rpc_retry_requires_exact_server_error(transaction_db, error):
     db, engine, sleep, invalidations = transaction_db
-    db._bulk_links = MagicMock(side_effect=error)
+    db.write_shard = MagicMock(side_effect=error)
     with pytest.raises(type(error)):
         db.process_batch([link()])
-    db._bulk_links.assert_called_once()
+    db.write_shard.assert_called_once()
     sleep.assert_not_called()
 
 
@@ -370,7 +371,7 @@ def test_duplicate_rpc_at_commit_never_replays_successful_additive_writes(transa
         original_commit(connection)
         raise StateError("XX000", DUPLICATE_RPC)
 
-    db._bulk_links = bulk
+    db.write_shard = bulk
     monkeypatch.setattr(engine.dialect, "do_commit", uncertain_commit)
     with pytest.raises((OperationalError, StateError)):
         db.process_batch([link()])
@@ -384,7 +385,7 @@ def test_missing_partition_recovery_preserves_transaction_retry_boundary(
     transaction_db, monkeypatch, disconnect_after_provisioning,
 ):
     from datetime import datetime, timezone
-    from containers.scheduler_ingest.ingestor.libs import db_ops
+    from containers.scheduler_ingest.ingestor.libs import database
 
     db, engine, sleep, invalidations = transaction_db
     attempts = []
@@ -410,8 +411,8 @@ def test_missing_partition_recovery_preserves_transaction_retry_boundary(
         provisioned.append((parents, months))
         return parents
 
-    monkeypatch.setattr(db, "_bulk_links", bulk)
-    monkeypatch.setattr(db_ops, "ensure_partitions", provision)
+    monkeypatch.setattr(db, "write_shard", bulk)
+    monkeypatch.setattr(database, "ensure_partitions", provision)
 
     assert db.process_batch([link()]) == [True]
     assert value(engine) == 1  # Neither failed attempt increments the counter.

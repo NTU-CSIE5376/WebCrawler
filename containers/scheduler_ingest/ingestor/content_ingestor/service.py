@@ -9,7 +9,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from libs.ipc.parquet import read_parquet_batches, routed_files
-from ..libs.db_ops import BATCH_SIZE
+from .database import BATCH_SIZE
 
 LOGGER = logging.getLogger("content_ingestor")
 

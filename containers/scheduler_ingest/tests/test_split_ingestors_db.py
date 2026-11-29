@@ -8,7 +8,8 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
-from containers.scheduler_ingest.ingestor.libs.db_ops import IngestDB, _HIST_COLS
+from containers.scheduler_ingest.ingestor.content_ingestor.database import ContentDatabase, _HIST_COLS
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
 
 
 @pytest.fixture
@@ -38,9 +39,9 @@ def db():
         c.execute(text('CREATE TABLE url_state_current_000 ('+', '.join(columns)+', PRIMARY KEY(url))'))
         c.execute(text('CREATE TABLE url_state_history_000 (snapshot_id BIGSERIAL PRIMARY KEY,snapshot_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,'+', '.join(columns)+')'))
         c.execute(text('CREATE TABLE url_event_counter_000 (url TEXT,event_date DATE,num_fetch_ok INTEGER DEFAULT 0,num_fetch_fail INTEGER DEFAULT 0,num_content_update INTEGER DEFAULT 0,accounted BOOLEAN,PRIMARY KEY(url,event_date))'))
-    store=IngestDB(sessionmaker(bind=engine,autoflush=False))
+    sessions=sessionmaker(bind=engine,autoflush=False)
     try:
-        yield store,engine
+        yield DiscoveryDatabase(sessions),ContentDatabase(sessions),engine
     finally:
         engine.dispose()
         with conn.cursor() as cur:
@@ -50,18 +51,20 @@ def db():
 
 @pytest.mark.parametrize('content_first',[False,True])
 def test_both_arrival_orders_preserve_fetch_state_and_discovery_metadata(db,content_first):
-    store,engine=db
+    discovery,content,engine=db
     link=dict(url='https://example.test/a',status='new',shard_id=0,domain_id=1,domain_score=.7,
               parent_page_score=.9,discovered_from='https://parent.test/',anchor_text='first',
               inlink_count_approx=7,inlink_count_external=3,discovery_source_type=1)
     result=dict(url=link['url'],status='ok',shard_id=0,domain_id=1,domain_score=.7,content_hash='hash',title='title')
     timings=[]
-    store.timing_observer=lambda stage,seconds:timings.append((stage,seconds))
-    for rec in ([result,link] if content_first else [link,result]):
-        store.process_batch([rec])
+    discovery.timing_observer = content.timing_observer = lambda stage,seconds:timings.append((stage,seconds))
+    writes = [(discovery,link),(content,result)]
+    for database,rec in (reversed(writes) if content_first else writes):
+        database.process_batch([rec])
     with engine.connect() as c:
         row=c.execute(text('SELECT domain_score,url_score,source,content_hash,num_fetch_ok_90d,num_content_update_90d,inlink_count_approx,inlink_count_external,anchor_text,parent_page_score,discovered_from,should_crawl FROM url_state_current_000')).one()
         assert tuple(row)==(.7,0.,0,'hash',1,1,7,3,'first',.9,'https://parent.test/',False)
         assert c.scalar(text('SELECT num_fetch_ok FROM url_event_counter_000'))==1
     stages={stage for stage,_ in timings}
-    assert {'discovery_upsert','content_upsert','history_insert','discovery_lookup','result_hash_lookup','commit'} <= stages
+    discovery_write = 'discovery_update' if content_first else 'discovery_insert'
+    assert {discovery_write,'content_upsert','history_insert','discovery_lookup','result_hash_lookup','commit'} <= stages

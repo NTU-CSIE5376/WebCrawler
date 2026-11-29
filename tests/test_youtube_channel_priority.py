@@ -6,8 +6,8 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from containers.scheduler_ingest.ingestor.libs import db_ops as ingest_db_ops
-from containers.scheduler_ingest.ingestor.libs.db_ops import IngestDB
+from containers.scheduler_ingest.ingestor.discovery_ingestor import database as discovery_db
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
 from containers.scheduler_ingest.router.service import _priority_fields
 from libs.ipc.new_link_record import SOURCE_YOUTUBE_CHANNEL
 
@@ -49,17 +49,20 @@ class RouterPriorityFieldsTest(unittest.TestCase):
 class AggregatePriorityTest(unittest.TestCase):
     def test_keeps_max_priority_regardless_of_order(self):
         recs = [_link(CHANNEL), _link(CHANNEL, 1.2), _link(CHANNEL, 1.8), _link(CHANNEL, 1.001)]
-        (out,) = IngestDB.aggregate_links(recs)
+        (out,) = DiscoveryDatabase.aggregate_links(recs)
         self.assertEqual(out["url_priority"], 1.8)
         self.assertEqual(out["source"], SOURCE_YOUTUBE_CHANNEL)
 
 
 class _Cursor:
+    def __init__(self, existing):
+        self.existing = existing
+
     def execute(self, sql, params=None):
-        pass
+        self.rows = [(url,) for url in params[0] if url in self.existing] if sql.startswith("SELECT url FROM") else []
 
     def fetchall(self):
-        return []
+        return self.rows
 
 
 class _Ranker:
@@ -72,12 +75,16 @@ class _Ranker:
 
 
 class BulkLinksPriorityTest(unittest.TestCase):
-    def _run(self, items):
+    def _run(self, items, existing=()):
         ranker = _Ranker()
-        db = IngestDB(Session=None, inline_ranker=ranker)
+        db = DiscoveryDatabase(Session=None, inline_ranker=ranker)
         captured = {}
 
-        def fake_execute_values(cur, sql, rows, page_size, fetch=False):
+        def fake_execute_values(cur, sql, rows, page_size, fetch=False, template=None):
+            if sql.lstrip().startswith("UPDATE"):
+                captured["update_sql"] = sql
+                cur.rowcount = len(rows)
+                return None
             if fetch:
                 captured["sql"] = sql
                 captured["rows"] = rows
@@ -85,8 +92,8 @@ class BulkLinksPriorityTest(unittest.TestCase):
             captured["history_rows"] = rows
             return None
 
-        with patch.object(ingest_db_ops, "execute_values", fake_execute_values):
-            db._bulk_links(cur=_Cursor(), shard_id=64, items=list(enumerate(items)))
+        with patch.object(discovery_db, "execute_values", fake_execute_values):
+            db.write_shard(cur=_Cursor(existing), shard_id=64, items=list(enumerate(items)))
         return ranker, captured
 
     def test_priority_rows_bypass_ranker(self):
@@ -101,19 +108,18 @@ class BulkLinksPriorityTest(unittest.TestCase):
         self.assertEqual(rows[VIDEO][-1], 0)
         self.assertEqual({r[-1] for r in captured["history_rows"]}, {0, SOURCE_YOUTUBE_CHANNEL})
 
-    def test_on_conflict_only_raises_natural_or_channel_rows(self):
-        _, captured = self._run([_link(CHANNEL, 1.455)])
-        sql = captured["sql"]
+    def test_update_only_raises_natural_or_channel_rows(self):
+        _, captured = self._run([_link(CHANNEL, 1.455)], existing={CHANNEL})
+        sql = captured["update_sql"]
         self.assertIn("anchor_text, source)", sql)
         guard = (
-            "EXCLUDED.source = 4 AND url_state_current_064.source IN (0, 4) AND "
-            "EXCLUDED.url_score > COALESCE(url_state_current_064.url_score, 0)"
+            "incoming.source = 4 AND current_url.source IN (0, 4) AND "
+            "incoming.url_score > COALESCE(current_url.url_score, 0)"
         )
         for col in ("url_score", "url_score_updated_at", "source"):
             self.assertIn(
-                f"{col} = CASE WHEN {guard}\n                THEN EXCLUDED.{col} "
-                f"ELSE url_state_current_064.{col} END",
-                sql,
+                f"{col} = CASE WHEN {guard} THEN incoming.{col} ELSE current_url.{col} END",
+                " ".join(sql.split()),
             )
 
 
