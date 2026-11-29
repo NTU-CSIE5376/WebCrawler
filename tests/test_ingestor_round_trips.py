@@ -26,10 +26,13 @@ class _Cursor:
         self.existing = dict(existing or {})
         self.frozen = set(frozen)
         self.sql = []
+        self.join_batch_sizes = []
         self._rows = []
 
     def execute(self, sql, params=None):
         self.sql.append(sql)
+        if sql.startswith("SET LOCAL yb_bnl_batch_size"):
+            self.join_batch_sizes.extend(params)
         if sql.startswith("SELECT url, content_hash FROM"):
             self._rows = [(u, self.existing[u]) for u in params[0] if u in self.existing]
         elif sql.startswith("SELECT url FROM"):
@@ -82,7 +85,7 @@ def _fake_execute_values(captured, insert_conflicts=(), missing_updates=()):
 
 class BulkLinksRoundTripTest(unittest.TestCase):
     def _run(self, items, cur, ranker=None, **write_races):
-        db = DiscoveryDatabase(Session=None, inline_ranker=ranker)
+        db = DiscoveryDatabase(Session=None, inline_ranker=ranker, yb_bnl_batch_size=8192)
         captured = []
         with patch.object(discovery_db, "execute_values", _fake_execute_values(captured, **write_races)):
             out = db.write_shard(cur=cur, shard_id=1, items=list(enumerate(items)))
@@ -100,6 +103,7 @@ class BulkLinksRoundTripTest(unittest.TestCase):
         updates = [rows for sql, rows in captured if sql.lstrip().startswith("UPDATE")]
         self.assertEqual([[row[0] for row in rows] for rows in inserts], [[new]])
         self.assertEqual([[row[0] for row in rows] for rows in updates], [[old]])
+        self.assertEqual(cur.join_batch_sizes, [8192])
         history = [rows for sql, rows in captured if "url_state_history" in sql]
         self.assertEqual([r[0] for r in history[0]], [new])
 
@@ -123,6 +127,7 @@ class BulkLinksRoundTripTest(unittest.TestCase):
         result, _ = self._run([_link("https://a.example/x")], cur)
         self.assertEqual(len(cur.lookups()), 1)
         self.assertEqual(result, {0: True})
+        self.assertEqual(cur.join_batch_sizes, [])
 
     def test_frozen_domains_are_cached_between_batches(self):
         db = DiscoveryDatabase(Session=None)

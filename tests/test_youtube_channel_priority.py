@@ -111,9 +111,9 @@ class BulkLinksPriorityTest(unittest.TestCase):
     def test_update_only_raises_natural_or_channel_rows(self):
         _, captured = self._run([_link(CHANNEL, 1.455)], existing={CHANNEL})
         sql = captured["update_sql"]
-        self.assertIn("anchor_text, source)", sql)
+        self.assertIn("anchor_text, url_score, url_score_updated_at, source)", sql)
         guard = (
-            "incoming.source = 4 AND current_url.source IN (0, 4) AND "
+            "current_url.source IN (0, 4) AND "
             "incoming.url_score > COALESCE(current_url.url_score, 0)"
         )
         for col in ("url_score", "url_score_updated_at", "source"):
