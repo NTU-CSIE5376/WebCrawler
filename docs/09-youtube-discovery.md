@@ -75,10 +75,10 @@ watch / channel URLs — only marketing pages and ~234K dead `/product/` pages
 └───────────────┬──────────────────────────────────────────────────────┘
                 ▼
 ┌─ ingestor ───────────────────────────────────────────────────────────┐
-│ aggregate_links / _bulk_links: dedupe by url, keep max url_priority  │
+│ Deduplicate discoveries by URL and keep the highest url_priority     │
 │ url_priority rows skip the inline ranker:                            │
 │   url_score = url_priority, url_score_updated_at = now(), source = 4 │
-│ INSERT … ON CONFLICT (url): raise url_score/source only when the     │
+│ UPDATE existing URL: raise url_score/source only when the           │
 │   existing row is source 0/4 and the new score is higher             │
 └───────────────┬──────────────────────────────────────────────────────┘
                 ▼
@@ -98,7 +98,7 @@ Code:
 - `containers/crawler/crawler/spiders/spider.py` — generic-link normalization, extractor hook
 - `containers/scheduler_ingest/router/service.py` — `_priority_fields`
 - `libs/ipc/new_link_record.py` — `url_priority` / `source` fields, `SOURCE_YOUTUBE_CHANNEL = 4`
-- `containers/scheduler_ingest/ingestor/libs/db_ops.py` — `_prefer_higher_priority`, `_bulk_links`
+- `containers/scheduler_ingest/ingestor/discovery_ingestor/database.py` — `_prefer_higher_priority`, `DiscoveryDatabase.write_shard()`
 
 No schema change: `source` already exists on `url_state_current_*` and
 `url_state_history_*` (`scripts/migrate_add_source.py`).
@@ -152,8 +152,8 @@ inserted at that point.
 1. **Spider, per page**: generic links are deduped after normalization;
    JSON-derived links are merged with them by URL, keeping the highest
    priority.
-2. **Ingestor, per folder / batch**: `aggregate_links` and `_bulk_links`
-   merge identical URLs (inlink counts summed, best parent, max priority).
+2. **Discovery ingestor, per batch**: merge identical URLs, sum inlink
+   counts, and keep the best parent and highest priority.
 3. **DB**: `url_state_current_064.url` is the PK (all `youtube.com` URLs
    pin to shard 64 via `ingest.yaml`). An existing URL is never re-inserted
    and rediscovery does not reset `should_crawl`, so crawled pages are not

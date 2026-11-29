@@ -1,12 +1,12 @@
 """Offline cache rollover regressions at the real configured capacity."""
 from unittest.mock import patch
 
-from containers.scheduler_ingest.ingestor.libs import db_ops
-from containers.scheduler_ingest.ingestor.libs.db_ops import IngestDB
+from containers.scheduler_ingest.ingestor.discovery_ingestor import database as discovery_db
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
 
 NOW = 1000.0
-MAX = db_ops.FROZEN_DOMAIN_CACHE_MAX
-TTL = db_ops.FROZEN_DOMAIN_CACHE_TTL_SEC
+MAX = discovery_db.FROZEN_DOMAIN_CACHE_MAX
+TTL = discovery_db.FROZEN_DOMAIN_CACHE_TTL_SEC
 
 
 class Cursor:
@@ -23,13 +23,13 @@ class Cursor:
 
 
 def full_cache(size=MAX):
-    db = IngestDB(Session=None)
+    db = DiscoveryDatabase(Session=None)
     db._frozen_cache = {did: (did % 2 == 0, NOW) for did in range(size)}
     return db
 
 
 def lookup(db, cur, ids):
-    with patch.object(db_ops.time, 'monotonic', return_value=NOW):
+    with patch.object(discovery_db.time, 'monotonic', return_value=NOW):
         return db._frozen_domains(cur, set(ids))
 
 

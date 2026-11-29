@@ -8,7 +8,7 @@ import pytest
 import pyarrow as pa
 from containers.scheduler_ingest.ingestor.discovery_ingestor.aggregation import aggregate_discoveries
 from containers.scheduler_ingest.tests.helpers.parquet_records import columns
-from containers.scheduler_ingest.ingestor.libs.db_ops import IngestDB
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
 from containers.scheduler_ingest.ingestor.libs.trap_filter import TrapFilter, TrapFilterConfig, read_audit_log
 from containers.scheduler_ingest.tests.test_split_ingestors import link, setup
 
@@ -66,7 +66,7 @@ def test_columnar_aggregation_preserves_metadata_and_compaction_order():
                     source=i%5) for i in range(600)]
     expected = []
     for sid in (0,1):
-        expected.extend(IngestDB.aggregate_links([r for r in records if r['shard_id']==sid]))
+        expected.extend(DiscoveryDatabase.aggregate_links([r for r in records if r['shard_id']==sid]))
     previous = None
     for start in range(0,len(records),37):
         table = pa.Table.from_batches([columns(records[start:start+37])['discovery']])

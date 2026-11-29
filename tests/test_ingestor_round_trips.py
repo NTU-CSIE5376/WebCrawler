@@ -9,8 +9,10 @@ import unittest
 from collections import Counter
 from unittest.mock import MagicMock, patch
 
-from containers.scheduler_ingest.ingestor.libs import db_ops as ingest_db_ops
-from containers.scheduler_ingest.ingestor.libs.db_ops import IngestDB
+from containers.scheduler_ingest.ingestor.content_ingestor import database as content_db
+from containers.scheduler_ingest.ingestor.content_ingestor.database import BATCH_SIZE, ContentDatabase
+from containers.scheduler_ingest.ingestor.discovery_ingestor import database as discovery_db
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
 from containers.scheduler_ingest.ingestor.discovery_ingestor.service import DiscoveryIngestor
 from containers.scheduler_ingest.ingestor.content_ingestor.service import ContentIngestor
 from containers.scheduler_ingest.tests.helpers.parquet_records import write_records
@@ -65,23 +67,25 @@ def _result(url, status="ok", content_hash="h-new"):
     }
 
 
-def _fake_execute_values(captured):
+def _fake_execute_values(captured, insert_conflicts=(), missing_updates=()):
     def fake(cur, sql, rows, page_size, fetch=False, template=None):
         captured.append((sql, rows))
+        if sql.lstrip().startswith("UPDATE url_state_current"):
+            cur.rowcount = sum(r[0] not in missing_updates for r in rows)
         if fetch:
             if "RETURNING url\n" in sql:
-                return [(r[0],) for r in rows]
+                return [(r[0],) for r in rows if r[0] not in insert_conflicts]
             return [tuple(r) for r in rows]
         return None
     return fake
 
 
 class BulkLinksRoundTripTest(unittest.TestCase):
-    def _run(self, items, cur, ranker=None):
-        db = IngestDB(Session=None, inline_ranker=ranker)
+    def _run(self, items, cur, ranker=None, **write_races):
+        db = DiscoveryDatabase(Session=None, inline_ranker=ranker)
         captured = []
-        with patch.object(ingest_db_ops, "execute_values", _fake_execute_values(captured)):
-            out = db._bulk_links(cur=cur, shard_id=1, items=list(enumerate(items)))
+        with patch.object(discovery_db, "execute_values", _fake_execute_values(captured, **write_races)):
+            out = db.write_shard(cur=cur, shard_id=1, items=list(enumerate(items)))
         return dict(out), captured
 
     def test_inline_ranker_shares_the_existence_lookup(self):
@@ -92,8 +96,27 @@ class BulkLinksRoundTripTest(unittest.TestCase):
         self.assertEqual(len(cur.lookups()), 1)
         self.assertEqual(ranker.calls, [[new]])
         self.assertEqual(result, {0: False, 1: True})
+        inserts = [rows for sql, rows in captured if "ON CONFLICT (url) DO NOTHING" in sql]
+        updates = [rows for sql, rows in captured if sql.lstrip().startswith("UPDATE")]
+        self.assertEqual([[row[0] for row in rows] for rows in inserts], [[new]])
+        self.assertEqual([[row[0] for row in rows] for rows in updates], [[old]])
         history = [rows for sql, rows in captured if "url_state_history" in sql]
         self.assertEqual([r[0] for r in history[0]], [new])
+
+    def test_skips_and_logs_both_lookup_write_races(self):
+        deleted, competing, new = ("https://a.example/" + p for p in ("deleted", "competing", "new"))
+        cur = _Cursor(existing={deleted: None})
+        with self.assertLogs("ingestor", level="WARNING") as logs:
+            result, captured = self._run(
+                [_link(deleted), _link(competing), _link(new)], cur,
+                insert_conflicts={competing}, missing_updates={deleted},
+            )
+        self.assertEqual(result, {0: False, 1: False, 2: True})
+        self.assertEqual(len(captured), 3)
+        self.assertEqual([r[0] for r in captured[-1][1]], [new])
+        warning, = logs.records
+        self.assertEqual(warning.event, "ingest.discovery_write_skipped")
+        self.assertEqual((warning.shard_id, warning.insert_conflicts, warning.missing_updates), (1, 1, 1))
 
     def test_without_ranker_one_lookup(self):
         cur = _Cursor()
@@ -102,7 +125,7 @@ class BulkLinksRoundTripTest(unittest.TestCase):
         self.assertEqual(result, {0: True})
 
     def test_frozen_domains_are_cached_between_batches(self):
-        db = IngestDB(Session=None)
+        db = DiscoveryDatabase(Session=None)
         cur = _Cursor(frozen={9})
         self.assertEqual(db._frozen_domains(cur, {7, 9}), {9})
         self.assertEqual(db._frozen_domains(cur, {7, 9}), {9})
@@ -113,13 +136,13 @@ class BulkLinksRoundTripTest(unittest.TestCase):
         self.assertEqual(len([s for s in cur.sql if "discovery_frozen" in s]), 2)
 
     def test_frozen_cache_expires(self):
-        db = IngestDB(Session=None)
+        db = DiscoveryDatabase(Session=None)
         cur = _Cursor(frozen={9})
-        with patch.object(ingest_db_ops.time, "monotonic", return_value=1000.0):
+        with patch.object(discovery_db.time, "monotonic", return_value=1000.0):
             self.assertEqual(db._frozen_domains(cur, {9}), {9})
         cur.frozen = set()
-        later = 1000.0 + ingest_db_ops.FROZEN_DOMAIN_CACHE_TTL_SEC
-        with patch.object(ingest_db_ops.time, "monotonic", return_value=later):
+        later = 1000.0 + discovery_db.FROZEN_DOMAIN_CACHE_TTL_SEC
+        with patch.object(discovery_db.time, "monotonic", return_value=later):
             self.assertEqual(db._frozen_domains(cur, {9}), set())
 
     def test_frozen_links_are_dropped(self):
@@ -128,8 +151,8 @@ class BulkLinksRoundTripTest(unittest.TestCase):
             [_link("https://f.example/a", domain_id=9), _link("https://a.example/b")], cur,
         )
         self.assertEqual(result, {0: False, 1: True})
-        upsert_rows = [rows for sql, rows in captured if "RETURNING url\n" in sql][0]
-        self.assertEqual([r[0] for r in upsert_rows], ["https://a.example/b"])
+        insert_rows = [rows for sql, rows in captured if "RETURNING url\n" in sql][0]
+        self.assertEqual([r[0] for r in insert_rows], ["https://a.example/b"])
 
 
 class BulkResultsRoundTripTest(unittest.TestCase):
@@ -139,7 +162,7 @@ class BulkResultsRoundTripTest(unittest.TestCase):
         fresh = "https://a.example/fresh"
         failed = "https://a.example/failed"
         cur = _Cursor(existing={same: "h-same", changed: "h-old", failed: None})
-        db = IngestDB(Session=None)
+        db = ContentDatabase(Session=None)
         captured = []
         items = [
             _result(same, content_hash="h-same"),
@@ -147,7 +170,7 @@ class BulkResultsRoundTripTest(unittest.TestCase):
             _result(fresh),
             _result(failed, status="fail"),
         ]
-        with patch.object(ingest_db_ops, "execute_values", _fake_execute_values(captured)):
+        with patch.object(content_db, "execute_values", _fake_execute_values(captured)):
             out = dict(db._bulk_results_unique(cur, 1, list(enumerate(items))))
         self.assertEqual(len(cur.lookups()), 1)
         self.assertEqual(
@@ -181,7 +204,7 @@ class FolderBatchingRoundTripTest(unittest.TestCase):
             self.assertTrue(checkpoint.progress.seen('20261128', '0010'))
         self.assertEqual(len({r['url'] for b in batches for r in b}), 12)
 
-    def _process_folder(self, db, recs, batch_size=ingest_db_ops.BATCH_SIZE):
+    def _process_folder(self, db, recs, batch_size=BATCH_SIZE):
         stats = MagicMock()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -204,15 +227,15 @@ class FolderBatchingRoundTripTest(unittest.TestCase):
         session_factory = MagicMock()
         session_factory.return_value = session
         ranker = _Ranker()
-        db = IngestDB(Session=session_factory, inline_ranker=ranker)
-        batch_size = ingest_db_ops.BATCH_SIZE
+        db = DiscoveryDatabase(Session=session_factory, inline_ranker=ranker)
+        batch_size = BATCH_SIZE
         recs = [
             {**_link(f"https://a.example/{sid}/{i}"), "shard_id": sid}
             for i in range(batch_size)
             for sid in range(16)
         ]
         captured = []
-        with patch.object(ingest_db_ops, "execute_values", _fake_execute_values(captured)):
+        with patch.object(discovery_db, "execute_values", _fake_execute_values(captured)):
             stats = self._process_folder(db, recs)
 
         # Mixed-shard slicing would issue 256 lookups and scoring calls for
