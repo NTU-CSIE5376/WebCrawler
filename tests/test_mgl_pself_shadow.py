@@ -300,3 +300,149 @@ class LoaderTest(unittest.TestCase):
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     unittest.main()
+
+
+class _TxSession(_Session):
+    """Records whether the Session.begin() block exited with an exception (= rollback)."""
+
+    def __init__(self, cursor):
+        super().__init__(cursor)
+        self.rolled_back = []
+
+    def __exit__(self, exc_type, *exc):
+        self.rolled_back.append(exc_type is not None)
+        return False
+
+
+class ServiceMglOnlyTest(unittest.TestCase):
+    """scorer=None + mgl_live: MGL-only mode used by the pre-deploy backfill (no legacy artifact)."""
+
+    ROWS = ServiceShadowTest.ROWS
+
+    def _svc(self, mgl, shards=1, batches=1):
+        cur = _Cursor(list(self.ROWS))
+        sess = _TxSession(cur)
+        cfg = GoldenDiscoveryRankerConfig(total_shards=shards, num_workers=1, worker_id=0, batch_size=10,
+                                          scan_interval_sec=60, max_batches_per_shard=batches,
+                                          domain_priority_steering_enabled=True)
+        svc = GoldenDiscoveryRankerService(cfg=cfg, Session=sess, scorer=None, shadow_scorer=mgl, mgl_live=True)
+        return svc, sess, cur
+
+    def _capture_writes(self):
+        written = []
+        orig = service_mod.execute_values
+        service_mod.execute_values = lambda c, sql, rows, page_size=None: written.extend(rows)
+        self.addCleanup(setattr, service_mod, "execute_values", orig)
+        return written
+
+    def test_writes_mgl_scores(self):
+        svc, sess, _ = self._svc(_Shadow())
+        written = self._capture_writes()
+        with self.assertLogs("golden_discovery_ranker_v1", level="INFO") as logs:
+            self.assertEqual(svc._score_batch(7), 5)
+        self.assertEqual([s for _, s in written], [0.001 * i for i in range(5)])
+        self.assertEqual(sess.rolled_back, [False])
+        self.assertTrue(any('"model": "mgl"' in line or "score_batch" in line for line in logs.output))
+
+    def test_failure_rolls_back_without_writing(self):
+        svc, sess, _ = self._svc(_Shadow(fail=True))
+        written = self._capture_writes()
+        with self.assertLogs("golden_discovery_ranker_v1", level="INFO") as logs:
+            with self.assertRaises(service_mod.MglScoringUnavailable):
+                svc._score_batch(7)
+        self.assertEqual(written, [])  # neither url_score nor url_score_updated_at is written
+        self.assertEqual(sess.rolled_back, [True])  # the exception left Session.begin(): rollback
+        err = [r for r in logs.records if getattr(r, "event", "") == "golden_discovery_ranker_v1.mgl_live_error"]
+        self.assertEqual(len(err), 1)
+        self.assertEqual(err[0].action, "rollback")
+
+    def test_run_once_moves_to_next_shard_after_rollback(self):
+        svc, sess, cur = self._svc(_Shadow(fail=True), shards=3, batches=4)
+        written = self._capture_writes()
+        with self.assertLogs("golden_discovery_ranker_v1", level="INFO"):
+            totals = svc.run_once()  # must not raise
+        self.assertEqual(totals, {"scored_urls": 0, "scored_batches": 0})
+        self.assertEqual(written, [])
+        # one claim per shard, not max_batches_per_shard retries of the same failing rows
+        self.assertEqual(len([q for q in cur.sql if "FOR UPDATE" in q]), 3)
+        self.assertEqual(sess.rolled_back, [True, True, True])
+
+    def test_legacy_present_still_falls_back(self):
+        # unchanged behaviour: with a legacy scorer, a failed MGL batch writes the legacy score
+        n, written, logs, _ = ServiceShadowTest._run(self, _Shadow(fail=True), live=True)
+        self.assertEqual(n, 5)
+        self.assertEqual(len(written), 5)
+        self.assertTrue(any('fallback_legacy' in line or "mgl_live_error" in line for line in logs))
+
+
+class LoadScorersTest(unittest.TestCase):
+    """main.load_scorers: when the legacy artifact may be absent."""
+
+    def setUp(self):
+        from unittest import mock
+        p = mock.patch.dict(os.environ, {k: v for k, v in os.environ.items()
+                                         if not k.startswith("GOLDEN_DISCOVERY_RANKER_V1_")}, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.mgl = Path(self.tmp.name) / "mgl.joblib"
+        _tiny_artifact(self.mgl)
+
+    def _load(self, **raw):
+        from containers.scheduler_control.scorer.main import load_scorers
+        return load_scorers(raw, 16)
+
+    def _events(self, logs):
+        return {getattr(r, "event", None): r for r in logs.records}
+
+    def test_missing_legacy_with_mgl_live_runs_mgl_only(self):
+        with self.assertLogs("golden_discovery_ranker_v1", level="INFO") as logs:
+            legacy, mgl, live = self._load(artifact_path="/nonexistent/legacy.joblib", mgl_live_enabled=True,
+                                           mgl_shadow_artifact=str(self.mgl))
+        self.assertIsNone(legacy)
+        self.assertIsInstance(mgl, MglPselfScorer)
+        self.assertTrue(live)
+        ev = self._events(logs)["golden_discovery_ranker_v1.legacy_scorer.disabled"]
+        self.assertEqual(ev.reason, "mgl_only")
+        self.assertIn("golden_discovery_ranker_v1.mgl_live.enabled", self._events(logs))
+
+    def test_missing_legacy_without_mgl_fails_as_before(self):
+        with self.assertLogs("golden_discovery_ranker_v1", level="INFO"):
+            with self.assertRaises(SystemExit):
+                self._load(artifact_path="/nonexistent/legacy.joblib")
+
+    def test_missing_legacy_and_missing_mgl_artifact_fails(self):
+        with self.assertLogs("golden_discovery_ranker_v1", level="INFO"):
+            with self.assertRaises(SystemExit):
+                self._load(artifact_path="/nonexistent/legacy.joblib", mgl_live_enabled=True,
+                           mgl_shadow_artifact="/nonexistent/mgl.joblib")
+
+    def test_missing_legacy_with_shadow_only_fails(self):
+        with self.assertLogs("golden_discovery_ranker_v1", level="INFO"):
+            with self.assertRaises(SystemExit):
+                self._load(artifact_path="/nonexistent/legacy.joblib", mgl_shadow_enabled=True,
+                           mgl_shadow_artifact=str(self.mgl))
+
+    def test_corrupt_legacy_artifact_still_fails_startup(self):
+        bad = Path(self.tmp.name) / "legacy.joblib"
+        bad.write_bytes(b"not a joblib file")
+        with self.assertRaises(Exception) as ctx:
+            self._load(artifact_path=str(bad), model_kind="v1", mgl_live_enabled=True,
+                       mgl_shadow_artifact=str(self.mgl))
+        self.assertNotIsInstance(ctx.exception, SystemExit)
+
+    def test_present_legacy_is_loaded_as_before(self):
+        from unittest import mock
+        import containers.scheduler_control.scorer.main as main_mod
+        legacy_path = Path(self.tmp.name) / "legacy.joblib"
+        legacy_path.write_bytes(b"x")
+        fake = mock.Mock(heads=["url"], metadata={})
+        with mock.patch.object(main_mod.GoldenDiscoveryRuntimeScorer, "load", return_value=fake) as load:
+            with self.assertLogs("golden_discovery_ranker_v1", level="INFO") as logs:
+                legacy, mgl, live = self._load(artifact_path=str(legacy_path), model_kind="v1",
+                                               mgl_live_enabled=True, mgl_shadow_artifact=str(self.mgl))
+        load.assert_called_once_with(str(legacy_path))
+        self.assertIs(legacy, fake)
+        self.assertTrue(live)
+        self.assertNotIn("golden_discovery_ranker_v1.legacy_scorer.disabled", self._events(logs))

@@ -17,6 +17,10 @@ from libs.scoring.score_update import should_write
 
 logger = logging.getLogger("golden_discovery_ranker_v1")
 
+
+class MglScoringUnavailable(Exception):
+    """MGL-only mode (no legacy scorer) and MGL scoring failed: the batch's transaction is rolled back."""
+
 # Ranker scores are clipped to [0, 1]; url_score > 1 is a manually assigned
 # priority (golden_inject = 3.0, wiki_pageview_inject = 1 + views/max) that the
 # ranker must not overwrite. Both inject scripts stamp url_score_updated_at, so
@@ -102,7 +106,7 @@ class GoldenDiscoveryRankerService:
         self,
         cfg: GoldenDiscoveryRankerConfig,
         Session: sessionmaker,
-        scorer: GoldenDiscoveryRuntimeScorer,
+        scorer: Optional[GoldenDiscoveryRuntimeScorer],
         shadow_scorer: Optional[Any] = None,
         mgl_live: bool = False,
     ):
@@ -118,6 +122,8 @@ class GoldenDiscoveryRankerService:
         # Step R2: write the MGL score to url_score instead of the v2 score.
         # Needs shadow_scorer; a batch whose MGL scoring fails falls back to v2.
         self.mgl_live = mgl_live and shadow_scorer is not None
+        # scorer=None with mgl_live is MGL-only mode (legacy artifact absent, see main.load_scorers):
+        # a failed MGL batch is rolled back and retried later instead of writing a legacy score.
 
     @staticmethod
     def _table(shard_id: int) -> str:
@@ -256,6 +262,9 @@ class GoldenDiscoveryRankerService:
 
                 scores = self._mgl_live_scores(shard_id, fetched) if self.mgl_live else None
                 model = "mgl" if scores is not None else "legacy"
+                if scores is None and self.scorer is None and self.mgl_live:
+                    # Raising inside Session.begin() rolls back the claim: no row is touched.
+                    raise MglScoringUnavailable(f"shard {shard_id}: MGL scoring failed, batch rolled back")
                 if scores is None:
                     scores = self._legacy_scores(fetched, urls)
                     # Shadow compare only when MGL is not live: a live batch
@@ -363,6 +372,7 @@ class GoldenDiscoveryRankerService:
                     "worker_id": self.cfg.worker_id,
                     "shard_id": shard_id,
                     "error": str(e),
+                    "action": "fallback_legacy" if self.scorer is not None else "rollback",
                 },
             )
             return None
@@ -410,6 +420,10 @@ class GoldenDiscoveryRankerService:
                                "worker_id": self.cfg.worker_id, "shard_id": shard_id,
                                "statement_timeout_sec": self.cfg.statement_timeout_sec},
                     )
+                    break
+                except MglScoringUnavailable:
+                    # Already logged as mgl_live_error (action=rollback). Move on to the next shard
+                    # instead of retrying the same rows in a tight loop.
                     break
                 if count == 0:
                     break

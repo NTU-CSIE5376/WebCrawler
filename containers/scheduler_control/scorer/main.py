@@ -83,51 +83,25 @@ def load_mgl(scorer_raw: dict[str, Any], worker_id: int):
     return mgl, bool(live_on and mgl is not None)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config", required=True)
-    ap.add_argument("--worker-id", type=int, required=True)
-    ap.add_argument("--once", action="store_true")
-    args = ap.parse_args()
+def load_scorers(scorer_raw: dict[str, Any], worker_id: int):
+    """(legacy scorer or None, MGL scorer or None, MGL live flag).
 
-    configure_logging(service=SERVICE_NAME, worker_id=args.worker_id)
-    raw = load_yaml(args.config)
-    pg = require(raw, "postgres")
-    scorer_raw: dict[str, Any] = dict(raw.get(SERVICE_NAME) or {})
-
-    enabled = _env_bool(f"{ENV_PREFIX}_ENABLED", bool(scorer_raw.get("enabled", False)))
-    if not enabled:
-        logger.info(
-            f"{SERVICE_NAME}.disabled",
-            extra={"event": f"{SERVICE_NAME}.disabled", "worker_id": args.worker_id},
-        )
-        return
-
+    The legacy ranker artifact is required, as before, unless MGL live is on and loads: then a missing
+    legacy artifact only logs legacy_scorer.disabled reason=mgl_only and the service runs MGL-only (a
+    batch whose MGL scoring fails is rolled back instead of falling back to the legacy score). A legacy
+    artifact that exists but does not load still fails startup.
+    """
     artifact_path = _env_str(f"{ENV_PREFIX}_ARTIFACT", str(scorer_raw.get("artifact_path", "")))
     if not artifact_path or not Path(artifact_path).exists():
-        raise SystemExit(f"Golden Discovery Ranker artifact not found: {artifact_path!r}")
-
-    num_workers = _env_int(f"{ENV_PREFIX}_WORKERS", int(scorer_raw.get("num_workers", 1)))
-    worker_id = int(args.worker_id)
-    if not (0 <= worker_id < num_workers):
-        raise SystemExit(f"worker-id {worker_id} not in configured range [0, {num_workers - 1}]")
-
-    engine = create_engine(
-        str(require(pg, "dsn")),
-        pool_pre_ping=True,
-        pool_recycle=1800,
-        pool_size=1,
-        max_overflow=1,
-        pool_timeout=30,
-        future=True,
-        connect_args={
-            "keepalives": 1,
-            "keepalives_idle": 30,
-            "keepalives_interval": 5,
-            "keepalives_count": 5,
-        },
-    )
-    Session = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+        mgl_scorer, mgl_live = load_mgl(scorer_raw, worker_id)
+        if not mgl_live:
+            raise SystemExit(f"Golden Discovery Ranker artifact not found: {artifact_path!r}")
+        logger.warning(
+            f"{SERVICE_NAME}.legacy_scorer.disabled",
+            extra={"event": f"{SERVICE_NAME}.legacy_scorer.disabled", "worker_id": worker_id,
+                   "reason": "mgl_only", "artifact_path": artifact_path},
+        )
+        return None, mgl_scorer, True
 
     # model_kind selects v1 (default) or the v2 prefetch-hybrid ranker. v2
     # optionally takes a v1 artifact as the fallback scorer for domains it does
@@ -155,6 +129,53 @@ def main() -> None:
             "score_version": scorer.metadata.get("score_version"),
         },
     )
+    mgl_scorer, mgl_live = load_mgl(scorer_raw, worker_id)
+    return scorer, mgl_scorer, mgl_live
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--worker-id", type=int, required=True)
+    ap.add_argument("--once", action="store_true")
+    args = ap.parse_args()
+
+    configure_logging(service=SERVICE_NAME, worker_id=args.worker_id)
+    raw = load_yaml(args.config)
+    pg = require(raw, "postgres")
+    scorer_raw: dict[str, Any] = dict(raw.get(SERVICE_NAME) or {})
+
+    enabled = _env_bool(f"{ENV_PREFIX}_ENABLED", bool(scorer_raw.get("enabled", False)))
+    if not enabled:
+        logger.info(
+            f"{SERVICE_NAME}.disabled",
+            extra={"event": f"{SERVICE_NAME}.disabled", "worker_id": args.worker_id},
+        )
+        return
+
+    num_workers = _env_int(f"{ENV_PREFIX}_WORKERS", int(scorer_raw.get("num_workers", 1)))
+    worker_id = int(args.worker_id)
+    if not (0 <= worker_id < num_workers):
+        raise SystemExit(f"worker-id {worker_id} not in configured range [0, {num_workers - 1}]")
+
+    engine = create_engine(
+        str(require(pg, "dsn")),
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        pool_size=1,
+        max_overflow=1,
+        pool_timeout=30,
+        future=True,
+        connect_args={
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 5,
+            "keepalives_count": 5,
+        },
+    )
+    Session = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+
+    scorer, mgl_scorer, mgl_live = load_scorers(scorer_raw, worker_id)
 
     cfg = GoldenDiscoveryRankerConfig(
         total_shards=_env_int(f"{ENV_PREFIX}_TOTAL_SHARDS", int(scorer_raw.get("total_shards", 256))),
@@ -199,7 +220,6 @@ def main() -> None:
                "min_age_days": cfg.min_age_days, "score_change_min_dlogit": cfg.score_change_min_dlogit},
     )
 
-    mgl_scorer, mgl_live = load_mgl(scorer_raw, worker_id)
     svc = GoldenDiscoveryRankerService(cfg=cfg, Session=Session, scorer=scorer,
                                        shadow_scorer=mgl_scorer, mgl_live=mgl_live)
     if args.once:
