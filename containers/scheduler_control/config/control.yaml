@@ -126,8 +126,12 @@ golden_discovery_ranker_v1:
   # calibrated next-batch golden probability, no golden-derived feature) to
   # url_score instead of the v2 score, using mgl_shadow_artifact. Scope, TTL and
   # min-age gates are unchanged, and url_score > 1 (inject/manual) is still never
-  # touched. Live wins over shadow: v2 is not computed for live batches. A batch
-  # whose MGL scoring fails logs mgl_live_error and writes the v2 score. Startup
+  # touched. Live wins over shadow: v2 is not computed for live batches. Every
+  # score written while live comes from MGL: a batch whose MGL scoring fails (or
+  # returns the wrong number of scores) logs mgl_live_error action=rollback and is
+  # rolled back, so url_score and url_score_updated_at stay unchanged and the rows
+  # are retried by a later batch. The legacy artifact stays loaded only for an
+  # explicit rollback (mgl_live_enabled: false). Startup
   # logs mgl_live.enabled / mgl_live.disabled (reason config or
   # artifact_load_failed). Off by default; kill switch:
   # GOLDEN_DISCOVERY_RANKER_V1_MGL_LIVE_ENABLED=false, then restart the workers
@@ -135,9 +139,9 @@ golden_discovery_ranker_v1:
   mgl_live_enabled: false
   # MGL-only mode: with mgl_live on and a loadable MGL artifact, a MISSING legacy
   # artifact_path no longer stops startup; it logs legacy_scorer.disabled
-  # reason=mgl_only, and a batch whose MGL scoring fails is rolled back (logged as
-  # mgl_live_error action=rollback) instead of writing a legacy score. A legacy
-  # artifact that exists but fails to load still fails startup.
+  # reason=mgl_only (a failed MGL batch is rolled back, as with the legacy
+  # artifact present). A legacy artifact that exists but fails to load still
+  # fails startup.
   # MGL P_self v2 (mgl_pself_v2.joblib, picked by the artifact's feature_version)
   # writes the RAW model probability, not the calibrated one. With v2 live and
   # the ingestor scoring at write time, periodic TTL rescoring adds nothing (the

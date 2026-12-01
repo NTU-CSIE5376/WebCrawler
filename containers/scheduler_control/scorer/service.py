@@ -19,7 +19,8 @@ logger = logging.getLogger("golden_discovery_ranker_v1")
 
 
 class MglScoringUnavailable(Exception):
-    """MGL-only mode (no legacy scorer) and MGL scoring failed: the batch's transaction is rolled back."""
+    """MGL live and MGL scoring failed: the batch's transaction is rolled back, so url_score and
+    url_score_updated_at stay unchanged and the rows remain eligible for a later batch."""
 
 # Ranker scores are clipped to [0, 1]; url_score > 1 is a manually assigned
 # priority (golden_inject = 3.0, wiki_pageview_inject = 1 + views/max) that the
@@ -119,11 +120,12 @@ class GoldenDiscoveryRankerService:
         # same batch with the candidate model and logs how it would re-rank it.
         # Never written to the DB; None = off.
         self.shadow_scorer = shadow_scorer
-        # Step R2: write the MGL score to url_score instead of the v2 score.
-        # Needs shadow_scorer; a batch whose MGL scoring fails falls back to v2.
+        # Step R2: write the MGL score to url_score instead of the legacy score.
+        # Needs shadow_scorer. With MGL live every written score comes from MGL: a batch whose MGL
+        # scoring fails is rolled back and retried later, never written with the legacy score (with
+        # TTL 0 a legacy-scored row would never be revisited). The legacy scorer stays loaded only
+        # for an explicit rollback (mgl_live off); scorer=None is MGL-only mode (main.load_scorers).
         self.mgl_live = mgl_live and shadow_scorer is not None
-        # scorer=None with mgl_live is MGL-only mode (legacy artifact absent, see main.load_scorers):
-        # a failed MGL batch is rolled back and retried later instead of writing a legacy score.
 
     @staticmethod
     def _table(shard_id: int) -> str:
@@ -260,16 +262,16 @@ class GoldenDiscoveryRankerService:
                     return 0
                 urls = [row[0] for row in fetched]
 
-                scores = self._mgl_live_scores(shard_id, fetched) if self.mgl_live else None
-                model = "mgl" if scores is not None else "legacy"
-                if scores is None and self.scorer is None and self.mgl_live:
-                    # Raising inside Session.begin() rolls back the claim: no row is touched.
-                    raise MglScoringUnavailable(f"shard {shard_id}: MGL scoring failed, batch rolled back")
-                if scores is None:
+                if self.mgl_live:
+                    scores = self._mgl_live_scores(shard_id, fetched)
+                    if scores is None:
+                        # Raising inside Session.begin() rolls back the claim: no row is touched.
+                        raise MglScoringUnavailable(f"shard {shard_id}: MGL scoring failed, batch rolled back")
+                    model = "mgl"
+                else:
                     scores = self._legacy_scores(fetched, urls)
-                    # Shadow compare only when MGL is not live: a live batch
-                    # skips v2, and a failed live batch would just fail again.
-                    if self.shadow_scorer is not None and not self.mgl_live:
+                    model = "legacy"
+                    if self.shadow_scorer is not None:
                         self._log_shadow(shard_id, fetched, scores)
                 rows, touch = [], []
                 for row, score in zip(fetched, scores):
@@ -361,9 +363,12 @@ class GoldenDiscoveryRankerService:
         ]
 
     def _mgl_live_scores(self, shard_id: int, fetched: list) -> Optional[list[float]]:
-        """MGL scores to write, or None so the batch falls back to the legacy scorer."""
+        """MGL scores to write, or None when MGL scoring failed (the caller rolls the batch back)."""
         try:
-            return self.shadow_scorer.score_many_rows(self._mgl_recs(fetched))
+            scores = self.shadow_scorer.score_many_rows(self._mgl_recs(fetched))
+            if len(scores) != len(fetched):
+                raise RuntimeError(f"MGL scorer returned {len(scores)} scores for {len(fetched)} rows")
+            return scores
         except Exception as e:
             logger.error(
                 "golden_discovery_ranker_v1.mgl_live_error",
@@ -372,7 +377,8 @@ class GoldenDiscoveryRankerService:
                     "worker_id": self.cfg.worker_id,
                     "shard_id": shard_id,
                     "error": str(e),
-                    "action": "fallback_legacy" if self.scorer is not None else "rollback",
+                    "action": "rollback",
+                    "rows": len(fetched),
                 },
             )
             return None

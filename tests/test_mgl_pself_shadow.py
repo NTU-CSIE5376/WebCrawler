@@ -228,13 +228,10 @@ class ServiceLiveTest(unittest.TestCase):
         self.assertTrue(any("score_batch" in line for line in logs))
         self.assertEqual(mgl.recs[3]["discovery_source_type"], 1)
 
-    def test_live_failure_falls_back_to_legacy_scores(self):
-        n, written, logs, _ = self._run(_Shadow(fail=True), live=True)
-        _, base_written, _, _ = self._run(None)
-        self.assertEqual(n, 5)
-        self.assertEqual(written, base_written)
-        self.assertTrue(any("mgl_live_error" in line for line in logs))
-        self.assertFalse(any("mgl_shadow_error" in line for line in logs))
+    def test_live_failure_does_not_write_legacy_scores(self):
+        # The legacy artifact is loaded (scorer=_LiveScorer), but a failed MGL batch is rolled back.
+        with self.assertRaises(service_mod.MglScoringUnavailable):
+            self._run(_Shadow(fail=True), live=True)
 
     def test_live_without_scorer_is_off(self):
         _, written, _, _ = self._run(None, live=True)
@@ -367,12 +364,67 @@ class ServiceMglOnlyTest(unittest.TestCase):
         self.assertEqual(len([q for q in cur.sql if "FOR UPDATE" in q]), 3)
         self.assertEqual(sess.rolled_back, [True, True, True])
 
-    def test_legacy_present_still_falls_back(self):
-        # unchanged behaviour: with a legacy scorer, a failed MGL batch writes the legacy score
-        n, written, logs, _ = ServiceShadowTest._run(self, _Shadow(fail=True), live=True)
-        self.assertEqual(n, 5)
-        self.assertEqual(len(written), 5)
-        self.assertTrue(any('fallback_legacy' in line or "mgl_live_error" in line for line in logs))
+
+
+class _CountingLegacy(_LiveScorer):
+    def __init__(self):
+        self.calls = 0
+
+    def score_many_rows(self, recs):
+        self.calls += 1
+        return super().score_many_rows(recs)
+
+
+class _WrongCount(_Shadow):
+    def score_many_rows(self, recs):
+        return super().score_many_rows(recs)[:-1]
+
+
+class ServiceLegacyPresentTest(ServiceMglOnlyTest):
+    """MGL live with the legacy artifact loaded (production): every written score comes from MGL. A failed
+    MGL batch leaves url_score and url_score_updated_at unchanged; legacy is used only with MGL live off."""
+
+    def _svc(self, mgl, shards=1, batches=1, live=True):
+        cur = _Cursor(list(self.ROWS))
+        sess = _TxSession(cur)
+        cfg = GoldenDiscoveryRankerConfig(total_shards=shards, num_workers=1, worker_id=0, batch_size=10,
+                                          scan_interval_sec=60, max_batches_per_shard=batches,
+                                          domain_priority_steering_enabled=True)
+        self.legacy = _CountingLegacy()
+        svc = GoldenDiscoveryRankerService(cfg=cfg, Session=sess, scorer=self.legacy, shadow_scorer=mgl,
+                                           mgl_live=live)
+        return svc, sess, cur
+
+    def test_failure_rolls_back_without_writing(self):
+        super().test_failure_rolls_back_without_writing()
+        self.assertEqual(self.legacy.calls, 0)
+
+    def test_wrong_score_count_rolls_back_without_writing(self):
+        svc, sess, _ = self._svc(_WrongCount())
+        written = self._capture_writes()
+        with self.assertLogs("golden_discovery_ranker_v1", level="INFO") as logs:
+            with self.assertRaises(service_mod.MglScoringUnavailable):
+                svc._score_batch(7)
+        self.assertEqual(written, [])
+        self.assertEqual(sess.rolled_back, [True])
+        self.assertEqual(self.legacy.calls, 0)
+        err = [r for r in logs.records if getattr(r, "event", "") == "golden_discovery_ranker_v1.mgl_live_error"]
+        self.assertEqual([(e.action, e.rows) for e in err], [("rollback", 5)])
+
+    def test_run_once_moves_to_next_shard_after_rollback(self):
+        super().test_run_once_moves_to_next_shard_after_rollback()
+        self.assertEqual(self.legacy.calls, 0)
+
+    def test_explicit_rollback_writes_legacy_scores(self):
+        # mgl_live off (kill switch): the loaded legacy artifact scores the batch as before.
+        svc, sess, _ = self._svc(_Shadow(fail=True), live=False)
+        written = self._capture_writes()
+        with self.assertLogs("golden_discovery_ranker_v1", level="INFO") as logs:
+            self.assertEqual(svc._score_batch(7), 5)
+        self.assertEqual([s for _, s in written], [0.5 + 0.01 * i for i in range(5)])
+        self.assertEqual(self.legacy.calls, 1)
+        self.assertEqual(sess.rolled_back, [False])
+        self.assertTrue(any('"model": "legacy"' in line or "score_batch" in line for line in logs.output))
 
 
 class LoadScorersTest(unittest.TestCase):

@@ -50,7 +50,7 @@ def load_mgl(scorer_raw: dict[str, Any], worker_id: int):
     """(MGL P_self scorer or None, live flag). Never fails startup: a bad artifact only disables MGL.
 
     mgl_shadow_enabled logs how MGL would re-rank each batch; mgl_live_enabled
-    writes the MGL score to url_score instead of the v2 score (step R2). Both
+    writes the MGL score to url_score instead of the legacy score (step R2). Both
     use mgl_shadow_artifact. Startup always logs mgl_shadow.* and mgl_live.*.
     """
     shadow_on = _env_bool(f"{ENV_PREFIX}_MGL_SHADOW_ENABLED", bool(scorer_raw.get("mgl_shadow_enabled", False)))
@@ -87,9 +87,10 @@ def load_scorers(scorer_raw: dict[str, Any], worker_id: int):
     """(legacy scorer or None, MGL scorer or None, MGL live flag).
 
     The legacy ranker artifact is required, as before, unless MGL live is on and loads: then a missing
-    legacy artifact only logs legacy_scorer.disabled reason=mgl_only and the service runs MGL-only (a
-    batch whose MGL scoring fails is rolled back instead of falling back to the legacy score). A legacy
-    artifact that exists but does not load still fails startup.
+    legacy artifact only logs legacy_scorer.disabled reason=mgl_only and the service runs MGL-only. With
+    MGL live, a batch whose MGL scoring fails is always rolled back, never written with the legacy score;
+    a loaded legacy scorer is used only when MGL live is off. A legacy artifact that exists but does not
+    load still fails startup.
     """
     artifact_path = _env_str(f"{ENV_PREFIX}_ARTIFACT", str(scorer_raw.get("artifact_path", "")))
     if not artifact_path or not Path(artifact_path).exists():
