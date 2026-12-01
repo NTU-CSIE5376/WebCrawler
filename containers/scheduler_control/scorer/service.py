@@ -3,15 +3,24 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from typing import Any, Optional
+
+import numpy as np
 
 from psycopg2.errors import QueryCanceled
 from psycopg2.extras import execute_values
 from sqlalchemy.orm import sessionmaker
 
 from libs.scoring.golden_discovery_runtime import GoldenDiscoveryRuntimeScorer
+from libs.scoring.score_update import should_write
 
 
 logger = logging.getLogger("golden_discovery_ranker_v1")
+
+
+class MglScoringUnavailable(Exception):
+    """MGL live and MGL scoring failed: the batch's transaction is rolled back, so url_score and
+    url_score_updated_at stay unchanged and the rows remain eligible for a later batch."""
 
 # Ranker scores are clipped to [0, 1]; url_score > 1 is a manually assigned
 # priority (golden_inject = 3.0, wiki_pageview_inject = 1 + views/max) that the
@@ -46,8 +55,51 @@ class GoldenDiscoveryRankerConfig:
     #     inline score until they age in. 0 disables the gate.
     rescore_ttl_days: int = 5
     min_age_days: int = 3
+    #   rescore_before: one-shot backfill cutoff (ISO timestamp, e.g. the MGL v2
+    #     switch time). When set it replaces the TTL clause: re-pick never-scored
+    #     rows or rows scored before this instant, so each row is rescored once
+    #     and then drops out. None = use rescore_ttl_days.
+    rescore_before: Optional[str] = None
+    #   score_change_min_dlogit: keep the stored url_score when the new score is
+    #     within this many log-odds of it (only url_score_updated_at advances, so
+    #     the offerer's url_score index entry is not rewritten). 0 = always write.
+    score_change_min_dlogit: float = 0.0
     # Per SQL statement, local to the scoring transaction.
     statement_timeout_sec: int = 30
+
+
+def _ranks(x: np.ndarray) -> np.ndarray:
+    order = np.argsort(x, kind="stable")
+    r = np.empty(len(x), dtype=np.float64)
+    r[order] = np.arange(len(x))
+    return r
+
+
+def shadow_stats(current: np.ndarray, shadow: np.ndarray) -> dict[str, float]:
+    """Agreement between the live score and the MGL shadow on one batch.
+
+    expected_golden is the sum of calibrated P_self, i.e. how many next-batch
+    golden URLs the shadow expects in this batch.
+    """
+    n = len(shadow)
+    if n == 0:
+        return {"n": 0}
+    k = max(1, n // 10)
+    top_cur = set(np.argsort(-current, kind="stable")[:k].tolist())
+    top_sh = set(np.argsort(-shadow, kind="stable")[:k].tolist())
+    if n > 1 and np.ptp(current) > 0 and np.ptp(shadow) > 0:
+        spearman = float(np.corrcoef(_ranks(current), _ranks(shadow))[0, 1])
+    else:
+        spearman = 0.0
+    return {
+        "n": n,
+        "spearman": round(spearman, 4),
+        "top10_overlap": round(len(top_cur & top_sh) / k, 4),
+        "expected_golden": round(float(shadow.sum()), 6),
+        "shadow_p50": float(np.percentile(shadow, 50)),
+        "shadow_p90": float(np.percentile(shadow, 90)),
+        "shadow_max": float(shadow.max()),
+    }
 
 
 class GoldenDiscoveryRankerService:
@@ -55,13 +107,25 @@ class GoldenDiscoveryRankerService:
         self,
         cfg: GoldenDiscoveryRankerConfig,
         Session: sessionmaker,
-        scorer: GoldenDiscoveryRuntimeScorer,
+        scorer: Optional[GoldenDiscoveryRuntimeScorer],
+        shadow_scorer: Optional[Any] = None,
+        mgl_live: bool = False,
     ):
         if cfg.statement_timeout_sec <= 0:
             raise ValueError("statement_timeout_sec must be positive")
         self.cfg = cfg
         self.Session = Session
         self.scorer = scorer
+        # MGL P_self shadow (fable-crawl-selection DESIGN.md, step R1): scores the
+        # same batch with the candidate model and logs how it would re-rank it.
+        # Never written to the DB; None = off.
+        self.shadow_scorer = shadow_scorer
+        # Step R2: write the MGL score to url_score instead of the legacy score.
+        # Needs shadow_scorer. With MGL live every written score comes from MGL: a batch whose MGL
+        # scoring fails is rolled back and retried later, never written with the legacy score (with
+        # TTL 0 a legacy-scored row would never be revisited). The legacy scorer stays loaded only
+        # for an explicit rollback (mgl_live off); scorer=None is MGL-only mode (main.load_scorers).
+        self.mgl_live = mgl_live and shadow_scorer is not None
 
     @staticmethod
     def _table(shard_id: int) -> str:
@@ -110,7 +174,11 @@ class GoldenDiscoveryRankerService:
             AND {MANUAL_PRIORITY_EXCLUDED}
         """
         gate_params = [self.cfg.min_age_days]
-        if self.cfg.rescore_ttl_days > 0:
+        if self.cfg.rescore_before:
+            gates += """ AND (u.url_score_updated_at IS NULL
+                OR u.url_score_updated_at < %s::timestamptz)"""
+            gate_params.append(self.cfg.rescore_before)
+        elif self.cfg.rescore_ttl_days > 0:
             gates += """ AND (u.url_score_updated_at IS NULL
                 OR u.url_score_updated_at < NOW() - make_interval(days => %s))"""
             gate_params.append(self.cfg.rescore_ttl_days)
@@ -144,7 +212,9 @@ class GoldenDiscoveryRankerService:
         # rows changed between discovery and locking are not blindly scored.
         cur.execute(
             f"""
-            SELECT u.url, u.inlink_count_approx, u.inlink_count_external, u.anchor_text
+            SELECT u.url, u.inlink_count_approx, u.inlink_count_external, u.anchor_text,
+                   u.discovery_source_type, u.discovered_from,
+                   u.url_score, u.url_score_updated_at IS NOT NULL
             FROM {table} u
             JOIN domain_state d ON d.domain_id = u.domain_id
             WHERE {gates}
@@ -174,7 +244,9 @@ class GoldenDiscoveryRankerService:
                 else:
                     cur.execute(
                         f"""
-                        SELECT url, inlink_count_approx, inlink_count_external, anchor_text
+                        SELECT url, inlink_count_approx, inlink_count_external, anchor_text,
+                               discovery_source_type, discovered_from,
+                               url_score, url_score_updated_at IS NOT NULL
                         FROM {table}
                         WHERE should_crawl = TRUE
                           AND url_score_updated_at IS NULL
@@ -190,41 +262,58 @@ class GoldenDiscoveryRankerService:
                     return 0
                 urls = [row[0] for row in fetched]
 
-                # v2 ranker consumes prefetch features (inlink/anchor) via
-                # score_many_rows; v1 only needs the URL string. Detect by
-                # capability so this path stays drop-in for both.
-                if hasattr(self.scorer, "score_many_rows"):
-                    recs = [
-                        {
-                            "url": row[0],
-                            "inlink_count_approx": row[1],
-                            "inlink_count_external": row[2],
-                            "anchor_text": row[3],
-                        }
-                        for row in fetched
-                    ]
-                    scores = self.scorer.score_many_rows(recs)
+                if self.mgl_live:
+                    scores = self._mgl_live_scores(shard_id, fetched)
+                    if scores is None:
+                        # Raising inside Session.begin() rolls back the claim: no row is touched.
+                        raise MglScoringUnavailable(f"shard {shard_id}: MGL scoring failed, batch rolled back")
+                    model = "mgl"
                 else:
-                    scores = self.scorer.score_many(urls)
-                rows = list(zip(urls, scores))
+                    scores = self._legacy_scores(fetched, urls)
+                    model = "legacy"
+                    if self.shadow_scorer is not None:
+                        self._log_shadow(shard_id, fetched, scores)
+                rows, touch = [], []
+                for row, score in zip(fetched, scores):
+                    old = row[6] if len(row) > 6 else None
+                    old_scored = bool(row[7]) if len(row) > 7 else False
+                    if should_write(old, old_scored, score, self.cfg.score_change_min_dlogit):
+                        rows.append((row[0], score))
+                    else:
+                        touch.append((row[0],))
 
                 # Keep score history compact: the ranker refreshes
                 # current.url_score in place and uses url_score_updated_at as
                 # the only completion bit.
-                execute_values(
-                    cur,
-                    f"""
-                    UPDATE {table} AS u
-                    SET
-                        url_score = v.score::double precision,
-                        url_score_updated_at = CURRENT_TIMESTAMP
-                    FROM (VALUES %s) AS v(url, score)
-                    WHERE u.url = v.url
-                    """,
-                    rows,
-                    page_size=len(rows),
-                )
-                scored = len(rows)
+                if rows:
+                    execute_values(
+                        cur,
+                        f"""
+                        UPDATE {table} AS u
+                        SET
+                            url_score = v.score::double precision,
+                            url_score_updated_at = CURRENT_TIMESTAMP
+                        FROM (VALUES %s) AS v(url, score)
+                        WHERE u.url = v.url
+                        """,
+                        rows,
+                        page_size=len(rows),
+                    )
+                # Score barely moved: advance only the completion bit, leave
+                # url_score (and its offerer index entry) untouched.
+                if touch:
+                    execute_values(
+                        cur,
+                        f"""
+                        UPDATE {table} AS u
+                        SET url_score_updated_at = CURRENT_TIMESTAMP
+                        FROM (VALUES %s) AS v(url)
+                        WHERE u.url = v.url
+                        """,
+                        touch,
+                        page_size=len(touch),
+                    )
+                scored = len(rows) + len(touch)
 
         logger.info(
             "golden_discovery_ranker_v1.score_batch",
@@ -233,11 +322,93 @@ class GoldenDiscoveryRankerService:
                 "worker_id": self.cfg.worker_id,
                 "shard_id": shard_id,
                 "scored_urls": scored,
+                "score_writes": len(rows),
+                "score_unchanged": len(touch),
                 "duration_s": round(time.monotonic() - started, 3),
                 "query_variant": "bounded_claim_once_v2",
+                "model": model,
             },
         )
         return scored
+
+    def _legacy_scores(self, fetched: list, urls: list[str]) -> list[float]:
+        # v2 ranker consumes prefetch features (inlink/anchor) via
+        # score_many_rows; v1 only needs the URL string. Detect by
+        # capability so this path stays drop-in for both.
+        if hasattr(self.scorer, "score_many_rows"):
+            recs = [
+                {
+                    "url": row[0],
+                    "inlink_count_approx": row[1],
+                    "inlink_count_external": row[2],
+                    "anchor_text": row[3],
+                }
+                for row in fetched
+            ]
+            return self.scorer.score_many_rows(recs)
+        return self.scorer.score_many(urls)
+
+    @staticmethod
+    def _mgl_recs(fetched: list) -> list[dict]:
+        return [
+            {
+                "url": row[0],
+                "inlink_count_approx": row[1],
+                "inlink_count_external": row[2],
+                "anchor_text": row[3],
+                "discovery_source_type": row[4],
+                "discovered_from": row[5],
+            }
+            for row in fetched
+        ]
+
+    def _mgl_live_scores(self, shard_id: int, fetched: list) -> Optional[list[float]]:
+        """MGL scores to write, or None when MGL scoring failed (the caller rolls the batch back)."""
+        try:
+            scores = self.shadow_scorer.score_many_rows(self._mgl_recs(fetched))
+            if len(scores) != len(fetched):
+                raise RuntimeError(f"MGL scorer returned {len(scores)} scores for {len(fetched)} rows")
+            return scores
+        except Exception as e:
+            logger.error(
+                "golden_discovery_ranker_v1.mgl_live_error",
+                extra={
+                    "event": "golden_discovery_ranker_v1.mgl_live_error",
+                    "worker_id": self.cfg.worker_id,
+                    "shard_id": shard_id,
+                    "error": str(e),
+                    "action": "rollback",
+                    "rows": len(fetched),
+                },
+            )
+            return None
+
+    def _log_shadow(self, shard_id: int, fetched: list, scores: list[float]) -> None:
+        """Log how the MGL P_self model would rank this batch. Failures are logged, never raised."""
+        try:
+            recs = self._mgl_recs(fetched)
+            shadow = np.asarray(self.shadow_scorer.score_many_rows(recs), dtype=np.float64)
+            stats = shadow_stats(np.asarray(scores, dtype=np.float64), shadow)
+        except Exception as e:
+            logger.error(
+                "golden_discovery_ranker_v1.mgl_shadow_error",
+                extra={
+                    "event": "golden_discovery_ranker_v1.mgl_shadow_error",
+                    "worker_id": self.cfg.worker_id,
+                    "shard_id": shard_id,
+                    "error": str(e),
+                },
+            )
+            return
+        logger.info(
+            "golden_discovery_ranker_v1.mgl_shadow",
+            extra={
+                "event": "golden_discovery_ranker_v1.mgl_shadow",
+                "worker_id": self.cfg.worker_id,
+                "shard_id": shard_id,
+                **stats,
+            },
+        )
 
     def run_once(self) -> dict[str, int]:
         totals = {"scored_urls": 0, "scored_batches": 0}
@@ -255,6 +426,10 @@ class GoldenDiscoveryRankerService:
                                "worker_id": self.cfg.worker_id, "shard_id": shard_id,
                                "statement_timeout_sec": self.cfg.statement_timeout_sec},
                     )
+                    break
+                except MglScoringUnavailable:
+                    # Already logged as mgl_live_error (action=rollback). Move on to the next shard
+                    # instead of retrying the same rows in a tight loop.
                     break
                 if count == 0:
                     break

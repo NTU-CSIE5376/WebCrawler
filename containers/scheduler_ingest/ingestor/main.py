@@ -86,6 +86,50 @@ def _load_inline_ranker(raw: dict[str, Any]) -> GoldenDiscoveryRuntimeScorer | N
     return ranker
 
 
+def _load_mgl_v2(raw: dict[str, Any]) -> tuple[Any, bool, float]:
+    """(MGL P_self v2 ranker or None, rescore_existing, score_change_min_dlogit).
+
+    Never fails startup: a missing artifact or a missing lightgbm wheel (images
+    built before this change) logs ingest_mgl_v2.disabled and the ingestor keeps
+    the v1 inline ranker. Startup always logs ingest_mgl_v2.* and
+    ingest_rescore_existing.*. Kill switch:
+    GOLDEN_DISCOVERY_RANKER_V1_INGEST_MGL_V2_ENABLED=false.
+    """
+    ranker_raw = _ranker_raw(raw)
+    on = _env_bool(f"{RANKER_ENV_PREFIX}_INGEST_MGL_V2_ENABLED", bool(ranker_raw.get("ingest_mgl_v2_enabled", False)))
+    path = _env_str(f"{RANKER_ENV_PREFIX}_INGEST_MGL_V2_ARTIFACT",
+                    str(ranker_raw.get("ingest_mgl_v2_artifact", "/app/artifacts/mgl_pself_v2.joblib")))
+    rescore_on = _env_bool(f"{RANKER_ENV_PREFIX}_INGEST_RESCORE_EXISTING_ENABLED",
+                           bool(ranker_raw.get("ingest_rescore_existing_enabled", False)))
+    min_dlogit = _env_float(f"{RANKER_ENV_PREFIX}_INGEST_SCORE_CHANGE_MIN_DLOGIT",
+                            float(ranker_raw.get("ingest_score_change_min_dlogit", 0.1)))
+
+    def _log(kind: str, enabled: bool, **extra) -> None:
+        state = "enabled" if enabled else "disabled"
+        log = LOGGER.info if enabled or extra.get("reason") == "config" else LOGGER.error
+        log(f"golden_discovery_ranker_v1.{kind}.{state}",
+            extra={"event": f"golden_discovery_ranker_v1.{kind}.{state}", **extra})
+
+    ranker = None
+    if not on:
+        _log("ingest_mgl_v2", False, reason="config")
+    else:
+        try:
+            from libs.scoring.mgl_pself_v2_runtime import MglPselfV2Scorer
+            ranker = MglPselfV2Scorer.load(path)
+        except Exception as e:  # ImportError on old images, missing/invalid artifact
+            _log("ingest_mgl_v2", False, reason="artifact_load_failed", artifact_path=path, error=str(e))
+        else:
+            _log("ingest_mgl_v2", True, artifact_path=path, model_name=ranker.metadata.get("model_name"),
+                 feature_version=ranker.feature_version)
+    rescore = bool(rescore_on and ranker is not None)
+    if rescore:
+        _log("ingest_rescore_existing", True, score_change_min_dlogit=min_dlogit)
+    else:
+        _log("ingest_rescore_existing", False, reason="config" if not rescore_on else "mgl_v2_disabled")
+    return ranker, rescore, min_dlogit
+
+
 def _inline_score_timeout_sec(raw: dict[str, Any]) -> float:
     ranker_raw = _ranker_raw(raw)
     return _env_float(
@@ -181,11 +225,15 @@ def main():
     )
     Session = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
+    mgl_v2, rescore_existing, min_dlogit = _load_mgl_v2(raw)
     db = IngestDB(
         Session,
         inline_ranker=_load_inline_ranker(raw),
         inline_score_timeout_sec=_inline_score_timeout_sec(raw),
         inline_score_batch_size=_inline_score_batch_size(raw),
+        mgl_v2_ranker=mgl_v2,
+        rescore_existing=rescore_existing,
+        score_change_min_dlogit=min_dlogit,
     )
     stats_dir=require(ingestor, "stats_dir")
     discovery_batch_size = _env_int(
