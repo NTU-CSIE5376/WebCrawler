@@ -40,7 +40,9 @@ class RankerClaimDatabaseTest(unittest.TestCase):
                 url TEXT PRIMARY KEY, domain_id BIGINT, should_crawl BOOLEAN,
                 first_seen TIMESTAMPTZ, url_score DOUBLE PRECISION,
                 url_score_updated_at TIMESTAMPTZ, inlink_count_approx BIGINT,
-                inlink_count_external BIGINT, anchor_text TEXT)""")
+                inlink_count_external BIGINT, anchor_text TEXT,
+                discovery_source_type SMALLINT NOT NULL DEFAULT 0,
+                discovered_from VARCHAR)""")
             # Correctness fixtures do not need a secondary index. Production
             # index use is checked separately with a non-executing EXPLAIN.
             cur.execute("SELECT to_regprocedure('yb_lock_status(oid,uuid)') IS NOT NULL")
@@ -140,7 +142,8 @@ class RankerClaimDatabaseTest(unittest.TestCase):
         self.assertEqual(caught.exception.pgcode,"55P03")
         probe.rollback(); a.rollback()
         new = self.claim(a)
-        self.assertEqual(old,new)
+        # The claim also returns the MGL columns; the legacy query has only the first four.
+        self.assertEqual(old,[r[:4] for r in new])
         self.assertEqual([r[0] for r in new],[self.url(1,i) for i in range(3)])
         with probe.cursor() as cur:
             cur.execute("SELECT url FROM url_state_current_000 WHERE url=%s FOR UPDATE NOWAIT", (self.url(2,0),))
@@ -220,7 +223,8 @@ class RankerClaimDatabaseTest(unittest.TestCase):
                         thread=threading.Thread(target=update_after_snapshot)
                         # Delay the first claim after its statement snapshot.
                         # The scalar subquery runs once, before rows are locked.
-                        query=query.replace("u.anchor_text\n","u.anchor_text || (SELECT pg_sleep(.3))::text\n",1)
+                        query=query.replace("u.anchor_text,\n","u.anchor_text || (SELECT pg_sleep(.3))::text,\n",1)
+                        assert "pg_sleep" in query, "claim query layout changed; update the delay injection"
                         thread.start()
                         try:
                             cursor.execute(query,params)
@@ -347,7 +351,8 @@ class RankerClaimDatabaseTest(unittest.TestCase):
         old_locks=self.explicit_lock_count(conn);conn.rollback()
         new=self.claim(conn,1000)
         new_locks=self.explicit_lock_count(conn)
-        self.assertEqual(old,new)
+        # The claim also returns the MGL columns; the legacy query has only the first four.
+        self.assertEqual(old,[r[:4] for r in new])
         self.assertEqual(len(new),1000)
         if self.yugabyte:
             self.assertEqual(old_locks,8000)
