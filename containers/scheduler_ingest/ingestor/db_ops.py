@@ -255,25 +255,49 @@ class IngestDB:
         return out
 
     def _mgl_v2_scores(
-        self, unique_items: list[tuple[int, dict]], existing: dict[str, "wtr.ExistingRow"],
+        self, shard_id: int, unique_items: list[tuple[int, dict]], existing: dict[str, "wtr.ExistingRow"],
     ) -> tuple[dict[str, float], dict[str, float], datetime | None]:
-        """(scores for new urls, scores to write for existing urls, scored_at)."""
+        """(scores for new urls, scores to write for existing urls, scored_at).
+
+        Inference failures never fail the ingest batch: if the model raises or returns the wrong
+        number of scores, the URLs and link metadata are still written, new URLs stay unscored
+        (url_score_updated_at NULL, picked up by the background ranker) and existing rows keep their
+        score. One ingest_mgl_v2_error line per failure records the shard and how many new URLs were
+        left unscored and how many triggered rescores were skipped.
+        """
         if self.inline_score_timeout_sec <= 0:
             return {}, {}, None
         deadline = time.monotonic() + self.inline_score_timeout_sec
         scored_at = datetime.now(timezone.utc)
         recs = [rec for _, rec in unique_items if rec.get("url_priority") is None]
         new_recs = [rec for rec in recs if rec["url"] not in existing]
-        new_scores = self._score_rows_until(new_recs, deadline)
+        planned = (wtr.plan(existing, [rec for rec in recs if rec["url"] in existing])
+                   if self.rescore_existing else [])
         st = self._rescore_stats
         st["new_links"] += len(new_recs)
+        try:
+            new_scores = self._score_rows_until(new_recs, deadline)
+        except Exception as e:
+            self._log_mgl_v2_error(shard_id, "new_links", e, new_unscored=len(new_recs),
+                                   rescore_skipped=len(planned))
+            if self.rescore_existing:
+                st["existing_links"] += sum(1 for rec in recs if rec["url"] in existing)
+                st["rescore_triggered"] += len(planned)
+                st["rescore_skipped_error"] += len(planned)
+            self._flush_rescore_stats()
+            return {}, {}, None
         st["new_scored"] += len(new_scores)
         rescore: dict[str, float] = {}
         if self.rescore_existing:
-            planned = wtr.plan(existing, [rec for rec in recs if rec["url"] in existing])
             st["existing_links"] += sum(1 for rec in recs if rec["url"] in existing)
             st["rescore_triggered"] += len(planned)
-            got = self._score_rows_until(planned, deadline)
+            try:
+                got = self._score_rows_until(planned, deadline)
+            except Exception as e:
+                self._log_mgl_v2_error(shard_id, "rescore_existing", e, new_unscored=0,
+                                       rescore_skipped=len(planned))
+                st["rescore_skipped_error"] += len(planned)
+                got = {}
             for url, score in got.items():
                 old = existing[url]
                 if should_write(old.url_score, old.scored, score, self.score_change_min_dlogit):
@@ -285,6 +309,16 @@ class IngestDB:
             st["timeout_batches"] += 1
         self._flush_rescore_stats()
         return new_scores, rescore, (scored_at if (new_scores or rescore) else None)
+
+    def _log_mgl_v2_error(self, shard_id: int, stage: str, error: Exception, *, new_unscored: int,
+                          rescore_skipped: int) -> None:
+        self._rescore_stats["inference_errors"] += 1
+        LOGGER.error(
+            "golden_discovery_ranker_v1.ingest_mgl_v2_error",
+            extra={"event": "golden_discovery_ranker_v1.ingest_mgl_v2_error", "shard_id": shard_id,
+                   "stage": stage, "error": f"{type(error).__name__}: {error}",
+                   "new_unscored": new_unscored, "rescore_skipped": rescore_skipped},
+        )
 
     def _flush_rescore_stats(self, force: bool = False) -> None:
         now = time.monotonic()
@@ -706,7 +740,7 @@ class IngestDB:
         if self.mgl_v2_ranker is not None:
             # New urls: scored from the full record. Existing urls (rescore_existing):
             # only those whose score should be rewritten end up in the dict.
-            new_scores, rescore_by_url, score_updated_at = self._mgl_v2_scores(unique_items, existing)
+            new_scores, rescore_by_url, score_updated_at = self._mgl_v2_scores(shard_id, unique_items, existing)
             score_by_url = {**new_scores, **rescore_by_url}
         elif self.inline_ranker is not None:
             # Crawler-assigned priorities bypass the model.

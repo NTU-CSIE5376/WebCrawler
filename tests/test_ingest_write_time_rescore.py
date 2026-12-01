@@ -63,8 +63,29 @@ class _V2:
                 for r in rows]
 
 
-def _run(items, existing, v2=True, rescore=True, timeout=10.0, min_dlogit=0.1):
-    ranker = _V2() if v2 else None
+class _Raises(_V2):
+    def score_many_rows(self, rows):
+        super().score_many_rows(rows)
+        raise RuntimeError("model blew up")
+
+
+class _ShortBy1(_V2):
+    def score_many_rows(self, rows):
+        return super().score_many_rows(rows)[:-1]
+
+
+class _FailsOnSecondCall(_V2):
+    """New links score fine; the rescore call (second) raises."""
+
+    def score_many_rows(self, rows):
+        out = super().score_many_rows(rows)
+        if len(self.calls) == 2:
+            raise RuntimeError("rescore blew up")
+        return out
+
+
+def _run(items, existing, v2=True, rescore=True, timeout=10.0, min_dlogit=0.1, ranker_cls=_V2):
+    ranker = ranker_cls() if v2 else None
     db = IngestDB(Session=None, inline_ranker=None, inline_score_timeout_sec=timeout,
                   mgl_v2_ranker=ranker, rescore_existing=rescore, score_change_min_dlogit=min_dlogit)
     cap = {}
@@ -147,6 +168,53 @@ class BulkLinksMglV2Test(unittest.TestCase):
         _, rows, cap = _run([_link(P + "new")], {}, v2=False)
         self.assertIsNone(rows[P + "new"][4])  # no inline ranker at all in this test
         self.assertNotIn("should_crawl IS NOT FALSE", cap["sql"])
+
+
+class InlineInferenceFailureTest(unittest.TestCase):
+    """A failing MGL v2 model never fails the ingest batch: URLs and link metadata are still upserted,
+    new URLs stay unscored for the background ranker, existing scores are kept, and the failure is logged."""
+
+    EXISTING = {P + "cross": _old(inl=2, score=0.5), P + "never": _old(inl=2, score=0.0, scored=False)}
+
+    def _items(self):
+        return [_link(u) for u in self.EXISTING] + [_link(P + "new", inl=2, anchor="big news")]
+
+    def _assert_nothing_scored(self, rows):
+        self.assertEqual(set(rows), {P + "new", P + "cross", P + "never"})  # every URL is still upserted
+        for url, row in rows.items():
+            self.assertIsNone(row[4], url)            # url_score_updated_at: unscored / unchanged
+        self.assertEqual(rows[P + "new"][3], 0.0)     # stored like an inline timeout row
+        self.assertEqual(rows[P + "new"][10], "big news")  # link metadata still written
+        self.assertEqual(rows[P + "new"][8], 2)
+
+    def _error_lines(self, logs):
+        return [r for r in logs.records if getattr(r, "event", "") == "golden_discovery_ranker_v1.ingest_mgl_v2_error"]
+
+    def test_raising_model_leaves_new_urls_unscored_and_keeps_existing_scores(self):
+        with self.assertLogs(ingest_db_ops.LOGGER, level="ERROR") as logs:
+            _, rows, cap = _run(self._items(), dict(self.EXISTING), ranker_cls=_Raises)
+        self._assert_nothing_scored(rows)
+        (err,) = self._error_lines(logs)
+        self.assertEqual((err.shard_id, err.stage, err.new_unscored, err.rescore_skipped), (9, "new_links", 1, 2))
+        self.assertIn("model blew up", err.error)
+        self.assertEqual([r[0] for r in cap["history_rows"]], [P + "new"])
+
+    def test_wrong_score_count_is_treated_as_failure(self):
+        with self.assertLogs(ingest_db_ops.LOGGER, level="ERROR") as logs:
+            _, rows, _ = _run(self._items(), dict(self.EXISTING), ranker_cls=_ShortBy1)
+        self._assert_nothing_scored(rows)
+        (err,) = self._error_lines(logs)
+        self.assertIn("returned 0 scores for 1 rows", err.error)
+
+    def test_rescore_failure_keeps_new_scores_and_existing_scores(self):
+        with self.assertLogs(ingest_db_ops.LOGGER, level="ERROR") as logs:
+            _, rows, _ = _run(self._items(), dict(self.EXISTING), ranker_cls=_FailsOnSecondCall)
+        self.assertAlmostEqual(rows[P + "new"][3], 0.203)
+        self.assertIsNotNone(rows[P + "new"][4])
+        self.assertIsNone(rows[P + "cross"][4])   # existing score kept (no rescore written)
+        self.assertIsNone(rows[P + "never"][4])
+        (err,) = self._error_lines(logs)
+        self.assertEqual((err.stage, err.new_unscored, err.rescore_skipped), ("rescore_existing", 0, 2))
 
 
 class MergeRulesTest(unittest.TestCase):
