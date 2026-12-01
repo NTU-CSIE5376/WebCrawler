@@ -47,7 +47,11 @@ def _env_str(name: str, default: str) -> str:
 
 
 def load_mgl(scorer_raw: dict[str, Any], worker_id: int):
-    """(MGL P_self scorer or None, live flag). Never fails startup: a bad artifact only disables MGL.
+    """(MGL P_self scorer or None, live flag).
+
+    Shadow only: a bad artifact disables MGL and the ranker keeps running. MGL live: a bad artifact
+    fails startup (SystemExit after mgl_live.disabled reason=artifact_load_failed), because running
+    on would write legacy scores while MGL is meant to be live. Kill switch: MGL_LIVE_ENABLED=false.
 
     mgl_shadow_enabled logs how MGL would re-rank each batch; mgl_live_enabled
     writes the MGL score to url_score instead of the legacy score (step R2). Both
@@ -80,6 +84,8 @@ def load_mgl(scorer_raw: dict[str, Any], worker_id: int):
             _log(kind, False, **failed)
         else:
             _log(kind, True, **loaded)
+    if live_on and mgl is None:
+        raise SystemExit(f"MGL live is enabled but the MGL artifact did not load: {path!r} ({failed.get('error')})")
     return mgl, bool(live_on and mgl is not None)
 
 

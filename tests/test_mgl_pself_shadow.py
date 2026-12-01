@@ -250,12 +250,20 @@ class LoaderTest(unittest.TestCase):
         self.assertEqual(ev["golden_discovery_ranker_v1.mgl_shadow.disabled"].reason, "config")
         self.assertEqual(ev["golden_discovery_ranker_v1.mgl_live.disabled"].reason, "config")
 
-    def test_missing_artifact_disables_instead_of_failing(self):
+    def test_missing_artifact_disables_shadow_instead_of_failing(self):
         with self.assertLogs("golden_discovery_ranker_v1", level="INFO") as logs:
-            self.assertEqual(load_mgl({"mgl_shadow_enabled": True, "mgl_live_enabled": True,
+            self.assertEqual(load_mgl({"mgl_shadow_enabled": True,
                                        "mgl_shadow_artifact": "/nonexistent.joblib"}, 0), (None, False))
         ev = self._events(logs)
         self.assertEqual(ev["golden_discovery_ranker_v1.mgl_shadow.disabled"].reason, "artifact_load_failed")
+
+    def test_missing_artifact_with_live_fails_startup(self):
+        # Running on would write legacy scores while MGL is meant to be live.
+        with self.assertLogs("golden_discovery_ranker_v1", level="INFO") as logs:
+            with self.assertRaises(SystemExit):
+                load_mgl({"mgl_shadow_enabled": True, "mgl_live_enabled": True,
+                          "mgl_shadow_artifact": "/nonexistent.joblib"}, 0)
+        ev = self._events(logs)
         self.assertEqual(ev["golden_discovery_ranker_v1.mgl_live.disabled"].reason, "artifact_load_failed")
 
     def test_shadow_only(self):
@@ -483,6 +491,38 @@ class LoadScorersTest(unittest.TestCase):
             self._load(artifact_path=str(bad), model_kind="v1", mgl_live_enabled=True,
                        mgl_shadow_artifact=str(self.mgl))
         self.assertNotIsInstance(ctx.exception, SystemExit)
+
+    def test_live_with_broken_mgl_artifact_fails_even_with_legacy_present(self):
+        # The production setup: legacy artifact present, MGL live on, MGL artifact unreadable. Starting
+        # anyway would write legacy scores while MGL is meant to be live, so startup fails instead.
+        from unittest import mock
+        import containers.scheduler_control.scorer.main as main_mod
+        legacy_path = Path(self.tmp.name) / "legacy.joblib"
+        legacy_path.write_bytes(b"x")
+        broken = Path(self.tmp.name) / "broken_mgl.joblib"
+        broken.write_bytes(b"not a joblib file")
+        fake = mock.Mock(heads=["url"], metadata={})
+        with mock.patch.object(main_mod.GoldenDiscoveryRuntimeScorer, "load", return_value=fake):
+            with self.assertLogs("golden_discovery_ranker_v1", level="INFO") as logs:
+                with self.assertRaises(SystemExit):
+                    self._load(artifact_path=str(legacy_path), model_kind="v1",
+                               mgl_live_enabled=True, mgl_shadow_artifact=str(broken))
+        self.assertEqual(self._events(logs)["golden_discovery_ranker_v1.mgl_live.disabled"].reason,
+                         "artifact_load_failed")
+
+    def test_explicit_rollback_with_broken_mgl_artifact_runs_legacy(self):
+        from unittest import mock
+        import containers.scheduler_control.scorer.main as main_mod
+        legacy_path = Path(self.tmp.name) / "legacy.joblib"
+        legacy_path.write_bytes(b"x")
+        fake = mock.Mock(heads=["url"], metadata={})
+        with mock.patch.object(main_mod.GoldenDiscoveryRuntimeScorer, "load", return_value=fake):
+            with self.assertLogs("golden_discovery_ranker_v1", level="INFO"):
+                legacy, mgl, live = self._load(artifact_path=str(legacy_path), model_kind="v1",
+                                               mgl_live_enabled=False, mgl_shadow_artifact="/nonexistent.joblib")
+        self.assertIs(legacy, fake)
+        self.assertIsNone(mgl)
+        self.assertFalse(live)
 
     def test_present_legacy_is_loaded_as_before(self):
         from unittest import mock

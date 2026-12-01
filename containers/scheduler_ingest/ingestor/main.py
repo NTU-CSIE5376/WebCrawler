@@ -86,17 +86,22 @@ def _load_inline_ranker(raw: dict[str, Any]) -> GoldenDiscoveryRuntimeScorer | N
     return ranker
 
 
+def _mgl_v2_requested(raw: dict[str, Any]) -> bool:
+    return _env_bool(f"{RANKER_ENV_PREFIX}_INGEST_MGL_V2_ENABLED",
+                     bool(_ranker_raw(raw).get("ingest_mgl_v2_enabled", False)))
+
+
 def _load_mgl_v2(raw: dict[str, Any]) -> tuple[Any, bool, float]:
     """(MGL P_self v2 ranker or None, rescore_existing, score_change_min_dlogit).
 
     Never fails startup: a missing artifact or a missing lightgbm wheel (images
-    built before this change) logs ingest_mgl_v2.disabled and the ingestor keeps
-    the v1 inline ranker. Startup always logs ingest_mgl_v2.* and
-    ingest_rescore_existing.*. Kill switch:
+    built before this change) logs ingest_mgl_v2.disabled reason=artifact_load_failed.
+    Ingestion keeps running; see _load_inline_scorers for what scores new links then.
+    Startup always logs ingest_mgl_v2.* and ingest_rescore_existing.*. Kill switch:
     GOLDEN_DISCOVERY_RANKER_V1_INGEST_MGL_V2_ENABLED=false.
     """
     ranker_raw = _ranker_raw(raw)
-    on = _env_bool(f"{RANKER_ENV_PREFIX}_INGEST_MGL_V2_ENABLED", bool(ranker_raw.get("ingest_mgl_v2_enabled", False)))
+    on = _mgl_v2_requested(raw)
     path = _env_str(f"{RANKER_ENV_PREFIX}_INGEST_MGL_V2_ARTIFACT",
                     str(ranker_raw.get("ingest_mgl_v2_artifact", "/app/artifacts/mgl_pself_v2.joblib")))
     rescore_on = _env_bool(f"{RANKER_ENV_PREFIX}_INGEST_RESCORE_EXISTING_ENABLED",
@@ -128,6 +133,27 @@ def _load_mgl_v2(raw: dict[str, Any]) -> tuple[Any, bool, float]:
     else:
         _log("ingest_rescore_existing", False, reason="config" if not rescore_on else "mgl_v2_disabled")
     return ranker, rescore, min_dlogit
+
+
+def _load_inline_scorers(raw: dict[str, Any]) -> tuple[Any, Any, bool, float]:
+    """(v1 inline ranker or None, MGL v2 ranker or None, rescore_existing, score_change_min_dlogit).
+
+    With MGL v2 enabled every inline score comes from MGL v2. If the v2 artifact does not load, the
+    v1 inline ranker is not used as a substitute: inline scoring is off, new links are stored
+    unscored (url_score_updated_at NULL) for the background ranker, and startup logs
+    golden_discovery_ranker_v1.ingest_inline.disabled reason=mgl_v2_unavailable. Ingestion itself
+    keeps running. With MGL v2 disabled the v1 inline ranker loads as before (explicit rollback).
+    """
+    mgl_v2, rescore_existing, min_dlogit = _load_mgl_v2(raw)
+    if _mgl_v2_requested(raw):
+        if mgl_v2 is None:
+            LOGGER.error(
+                "golden_discovery_ranker_v1.ingest_inline.disabled",
+                extra={"event": "golden_discovery_ranker_v1.ingest_inline.disabled",
+                       "reason": "mgl_v2_unavailable"},
+            )
+        return None, mgl_v2, rescore_existing, min_dlogit
+    return _load_inline_ranker(raw), None, rescore_existing, min_dlogit
 
 
 def _inline_score_timeout_sec(raw: dict[str, Any]) -> float:
@@ -225,10 +251,10 @@ def main():
     )
     Session = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
-    mgl_v2, rescore_existing, min_dlogit = _load_mgl_v2(raw)
+    inline_v1, mgl_v2, rescore_existing, min_dlogit = _load_inline_scorers(raw)
     db = IngestDB(
         Session,
-        inline_ranker=_load_inline_ranker(raw),
+        inline_ranker=inline_v1,
         inline_score_timeout_sec=_inline_score_timeout_sec(raw),
         inline_score_batch_size=_inline_score_batch_size(raw),
         mgl_v2_ranker=mgl_v2,

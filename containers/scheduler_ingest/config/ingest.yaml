@@ -56,9 +56,13 @@ golden_discovery_ranker_v1:
   # the discovery upsert when an inlink counter crosses a power of two
   # (n + 1 = 2, 4, 8, ...) or the parent changes; the new score is written only
   # when it moved by >= ingest_score_change_min_dlogit log-odds. Needs the
-  # lightgbm wheel (image rebuilt with this change); without it, or without the
-  # artifact, startup logs golden_discovery_ranker_v1.ingest_mgl_v2.disabled and
-  # the v1 inline ranker keeps running. Env overrides:
+  # lightgbm wheel (image rebuilt with this change). With v2 enabled every inline
+  # score comes from v2: without the wheel or the artifact, startup logs
+  # ingest_mgl_v2.disabled reason=artifact_load_failed and
+  # ingest_inline.disabled reason=mgl_v2_unavailable, the v1 inline ranker is NOT
+  # used instead, and new links are stored unscored for the background ranker
+  # (ingestion keeps running). An inference error leaves that batch's new links
+  # unscored and existing scores unchanged (ingest_mgl_v2_error). Env overrides:
   # GOLDEN_DISCOVERY_RANKER_V1_INGEST_MGL_V2_ENABLED (kill switch),
   # ..._INGEST_MGL_V2_ARTIFACT, ..._INGEST_RESCORE_EXISTING_ENABLED,
   # ..._INGEST_SCORE_CHANGE_MIN_DLOGIT. Shares ingest_inline_score_timeout_sec
