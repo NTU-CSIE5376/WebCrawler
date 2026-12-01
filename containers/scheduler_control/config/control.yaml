@@ -133,7 +133,9 @@ golden_discovery_ranker_v1:
   # are retried by a later batch. The legacy artifact stays loaded only for an
   # explicit rollback (mgl_live_enabled: false). Startup
   # logs mgl_live.enabled / mgl_live.disabled (reason config or
-  # artifact_load_failed). Off by default; kill switch:
+  # artifact_load_failed). With mgl_live on, an MGL artifact that does not load
+  # fails startup (it would otherwise write legacy scores); a shadow-only load
+  # failure just disables the shadow. Off by default; kill switch:
   # GOLDEN_DISCOVERY_RANKER_V1_MGL_LIVE_ENABLED=false, then restart the workers
   # (rows already written keep the MGL score until the TTL re-scores them).
   mgl_live_enabled: false

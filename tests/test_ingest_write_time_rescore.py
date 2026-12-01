@@ -281,5 +281,49 @@ class LoaderTest(unittest.TestCase):
             self.assertEqual(ingest_main._load_mgl_v2(raw)[:2], (None, False))
 
 
+class InlineScorerSelectionTest(LoaderTest):
+    """With MGL v2 enabled every inline score comes from v2: a v2 load failure never falls back to v1."""
+
+    V1_ON = {"ingest_inline_enabled": True}
+
+    def _select(self, ranker_raw):
+        sentinel = object()
+        with patch.object(ingest_main, "_load_inline_ranker", return_value=sentinel) as load_v1:
+            with self.assertLogs("ingestor", level="INFO") as logs:
+                out = ingest_main._load_inline_scorers({"golden_discovery_ranker_v1": ranker_raw})
+        return out, sentinel, load_v1, logs
+
+    def test_v2_load_failure_turns_inline_scoring_off(self):
+        (v1, v2, rescore, _), _, load_v1, logs = self._select(
+            {**self.V1_ON, "ingest_mgl_v2_enabled": True, "ingest_rescore_existing_enabled": True,
+             "ingest_mgl_v2_artifact": "/nonexistent.joblib"})
+        self.assertIsNone(v1)
+        self.assertIsNone(v2)
+        self.assertFalse(rescore)
+        load_v1.assert_not_called()
+        rec = [r for r in logs.records if getattr(r, "event", "") == "golden_discovery_ranker_v1.ingest_inline.disabled"]
+        self.assertEqual([r.reason for r in rec], ["mgl_v2_unavailable"])
+
+    def test_v2_loaded_replaces_v1(self):
+        (v1, v2, rescore, _), _, load_v1, _ = self._select(
+            {**self.V1_ON, "ingest_mgl_v2_enabled": True, "ingest_mgl_v2_artifact": self._artifact()})
+        self.assertIsNone(v1)
+        self.assertIsNotNone(v2)
+        load_v1.assert_not_called()
+
+    def test_v2_off_keeps_v1_for_explicit_rollback(self):
+        os.environ["GOLDEN_DISCOVERY_RANKER_V1_INGEST_MGL_V2_ENABLED"] = "false"
+        (v1, v2, _, _), sentinel, load_v1, _ = self._select({**self.V1_ON, "ingest_mgl_v2_enabled": True})
+        self.assertIs(v1, sentinel)
+        self.assertIsNone(v2)
+        load_v1.assert_called_once()
+
+    def test_unscored_when_inline_scoring_is_off(self):
+        # What the ingestor then does with new links: stored unscored, picked up by the background ranker.
+        _, rows, _ = _run([_link(P + "new")], {}, v2=False, rescore=False)
+        self.assertEqual(rows[P + "new"][3], 0.0)
+        self.assertIsNone(rows[P + "new"][4])
+
+
 if __name__ == "__main__":
     unittest.main()
