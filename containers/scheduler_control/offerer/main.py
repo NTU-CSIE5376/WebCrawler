@@ -33,11 +33,19 @@ def main() -> None:
     if not (id_start <= offerer_id <= id_end):
         raise SystemExit(f"offerer-id {offerer_id} not in configured range [{id_start}, {id_end}]")
 
+    strategy_name = os.environ.get("OFFERER_STRATEGY", "").lower()
+    job_api_url = str(offerer.get("job_api_url", ""))
+    demand_query_workers = 1
+    if strategy_name == "golden_discovery_ranker_v1" and job_api_url:
+        demand_query_workers = int(offerer.get("job_demand_query_workers", 1))
+        if demand_query_workers < 1:
+            raise ValueError("job_demand_query_workers must be positive")
+
     engine = create_engine(
         str(require(pg, "dsn")),
         pool_pre_ping=True,
         pool_recycle=1800,
-        pool_size=2,
+        pool_size=max(2, demand_query_workers),
         max_overflow=1,
         pool_timeout=30,
         future=True,
@@ -50,12 +58,12 @@ def main() -> None:
     )
     Session = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
-    strategy_name = os.environ.get("OFFERER_STRATEGY", "").lower()
     if strategy_name == "read_only":
         selector = ReadOnlyStrategy(Session=Session)
     elif strategy_name == "golden_discovery_ranker_v1":
         selector = GoldenDiscoveryRankerV1Strategy(
-            Session=Session, use_url_priority=bool(offerer.get("job_api_url")))
+            Session=Session, use_url_priority=bool(job_api_url),
+            demand_query_workers=demand_query_workers)
     else:
         selector = ExampleStrategy(Session=Session)
 
@@ -72,7 +80,7 @@ def main() -> None:
         low_watermark_domains=int(offerer.get("low_watermark_domains", 16)),
         per_domain_url_cap=int(offerer.get("per_domain_url_cap", 100)),
         stats_dir=str(offerer.get("stats_dir", "/data/ipc/stats")),
-        job_api_url=str(offerer.get("job_api_url", "")),
+        job_api_url=job_api_url,
         job_api_max_urls=int(offerer.get("job_api_max_urls", 10000)),
         max_outstanding_job_urls=int(offerer.get("max_outstanding_job_urls", 100000)),
         job_allocation_method=str(offerer.get("job_allocation_method", "mip")),
