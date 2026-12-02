@@ -31,8 +31,11 @@ class ReadyBatch:
 class DiscoveryIngestor:
     def __init__(self, db, stats, checkpoint, trap_filter=None, distinct_url_limit=64000,
                  max_buffer_bytes=2 * 1024**3, idle_seconds=600, max_age_seconds=600,
-                 clock=time.monotonic, *, max_in_flight_batches=1):
-        if min(distinct_url_limit, max_buffer_bytes, idle_seconds, max_age_seconds) <= 0:
+                 clock=time.monotonic, *, max_in_flight_batches=1, dedicated=False,
+                 filter_cache_capacity=None):
+        if filter_cache_capacity is None:
+            filter_cache_capacity = FILTER_CACHE_CAPACITY
+        if min(distinct_url_limit, max_buffer_bytes, idle_seconds, max_age_seconds, filter_cache_capacity) <= 0:
             raise ValueError("discovery buffer limits and timers must be positive")
         if type(max_in_flight_batches) is not int or not 1 <= max_in_flight_batches <= 4:
             raise ValueError("max_in_flight_batches must be an integer from 1 to 4")
@@ -43,8 +46,10 @@ class DiscoveryIngestor:
         self.max_in_flight_batches = max_in_flight_batches
         self.executor = (
             ThreadPoolExecutor(max_workers=max_in_flight_batches, thread_name_prefix="discovery-db")
-            if max_in_flight_batches > 1 else None
+            if dedicated or max_in_flight_batches > 1 else None
         )
+        self.dedicated = dedicated
+        self.filter_cache_capacity = filter_cache_capacity
         self.in_flight = {}  # Shard -> (future, ready batch).
         self.ready = defaultdict(deque)
         self.epoch = 0
@@ -124,7 +129,7 @@ class DiscoveryIngestor:
         touched = pc.coalesce(pc.take(entries['last_seen'],old_index),self.filter_cache['last_seen'])
         old = self.filter_cache.set_column(2,'last_seen',touched)
         fresh = entries.filter(pc.is_null(pc.index_in(entries['url'],value_set=self.filter_cache['url'])))
-        self.filter_cache = pa.concat_tables([old,fresh]).sort_by([('last_seen','descending')]).slice(0,FILTER_CACHE_CAPACITY)
+        self.filter_cache = pa.concat_tables([old,fresh]).sort_by([('last_seen','descending')]).slice(0,self.filter_cache_capacity)
 
     def add_batch(self, batch):
         self._reap_completed_writes()
@@ -293,7 +298,7 @@ class DiscoveryIngestor:
         started = self.clock()
         records = 0
         for path in routed_files(folder, 'discovery'):
-            for batch in read_parquet_batches(path, 'discovery'):
+            for batch in read_parquet_batches(path, 'discovery', preserve_row_groups=self.dedicated):
                 self.add_batch(batch)
                 records += batch.num_rows
                 self.flush_if_due()

@@ -35,17 +35,20 @@ class ShardWriter:
     This coordinates ingestion processes on a shared POSIX filesystem. Other
     database writers still use database concurrency control as before.
     """
-    def __init__(self, db, worker_id, shards_per_worker, lock_dir, discovery):
+    def __init__(self, db, worker_id, shards_per_worker, lock_dir, discovery, *, shard_id=None):
         self.db = db
         self.worker_id = worker_id
         self.shards_per_worker = shards_per_worker
         self.lock_dir = Path(lock_dir)
         self.discovery = discovery
+        self.shard_id = shard_id
 
     def validate(self, record):
         sid = int(record["shard_id"])
         if sid // self.shards_per_worker != self.worker_id:
             raise ValueError(f"shard {sid} is not owned by worker {self.worker_id}")
+        if self.shard_id is not None and sid != self.shard_id:
+            raise ValueError(f"shard {sid} was sent to dedicated worker {self.shard_id}")
         if (record.get("status") == "new") != self.discovery:
             raise ValueError("record sent to the wrong ingestion component")
         return sid
@@ -145,6 +148,21 @@ def run(kind, service_factory, database_factory):
         reader = FolderReader(fmt(require(settings, "result_dir_template")), checkpoint.progress,
                               int(settings.get("interval_minutes", 10)))
         is_discovery = kind == "discovery_ingestor"
+        if is_discovery:
+            from ..discovery_ingestor.dedicated import run_dedicated, workspace_for
+
+            dedicated = settings.get("per_shard_workers", False)
+            if type(dedicated) is not bool:
+                raise ValueError("per_shard_workers must be a boolean")
+            workspace = workspace_for(checkpoint)
+            if dedicated:
+                first_shard = args.worker_id * shards_per_worker
+                shards = range(first_shard, min(first_shard + shards_per_worker, num_shards))
+                run_dedicated(raw, args.worker_id, shards_per_worker, shards, lock_dir, checkpoint,
+                              reader, workspace, database_factory, lambda: stopping)
+                return
+            if (workspace / "active").exists():
+                raise RuntimeError("drain dedicated discovery workers before returning to shared mode")
         concurrency = discovery_batch_concurrency(settings) if is_discovery else 1
         db = database_factory(str(require(raw["postgres"], "dsn")), raw)
         writer = ShardWriter(db, args.worker_id, shards_per_worker, lock_dir, is_discovery)

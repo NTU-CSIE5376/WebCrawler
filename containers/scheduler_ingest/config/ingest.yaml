@@ -32,10 +32,12 @@ ingestion:
 # Both components read the existing destination-sharded stream. Independent
 # checkpoints separate discovery backlog from fetched-result ingestion.
 discovery_ingestor:
+  per_shard_workers: false
   distinct_urls_per_shard: 64000
   database:
     yb_bnl_batch_size: 8192
     max_in_flight_batches: 1  # Per owner, with one active batch per shard.
+    hosts: []  # Optional YSQL endpoints for dedicated workers.
   max_buffer_mib: 2048
   idle_flush_seconds: 600
   max_buffer_age_seconds: 600
