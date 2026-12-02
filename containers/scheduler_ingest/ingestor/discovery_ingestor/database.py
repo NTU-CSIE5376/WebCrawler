@@ -60,6 +60,7 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
         *,
         dsn: str | None = None,
         yb_bnl_batch_size: int | None = None,
+        pool_size: int = 1,
         mgl_v2_ranker=None,
         rescore_existing: bool = False,
         score_change_min_dlogit: float = 0.1,
@@ -68,7 +69,7 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
             type(yb_bnl_batch_size) is not int or not 1 <= yb_bnl_batch_size <= 2**31 - 1
         ):
             raise ValueError("yb_bnl_batch_size must be a positive 32-bit integer or null")
-        super().__init__(Session, dsn=dsn)
+        super().__init__(Session, dsn=dsn, pool_size=pool_size)
         self.inline_ranker = inline_ranker
         self.mgl_v2_ranker = mgl_v2_ranker
         self.rescore_existing = bool(rescore_existing and mgl_v2_ranker is not None)
@@ -81,6 +82,7 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
         self.inline_score_batch_size = max(1, inline_score_batch_size)
         self.yb_bnl_batch_size = yb_bnl_batch_size
         self._frozen_cache: dict[int, tuple[bool, float]] = {}
+        self._frozen_cache_lock = Lock()
 
     def statement_stage(self, prefix: str) -> str:
         if prefix.startswith(("select url from", "select url, inlink_count_approx")):
@@ -209,26 +211,27 @@ class DiscoveryDatabase(IngestionDatabase[bool]):
         Answers are cached for FROZEN_DOMAIN_CACHE_TTL_SEC."""
         if not domain_ids:
             return set()
-        now = time.monotonic()
-        cache = self._frozen_cache
-        # Expired entries are replacements, not additional cache keys.
-        # Invalidate before selecting stale ids so every requested id is refilled.
-        if len(cache) + sum(did not in cache for did in domain_ids) > FROZEN_DOMAIN_CACHE_MAX:
-            cache.clear()
-        stale = [
-            did for did in domain_ids
-            if did not in cache or now - cache[did][1] >= FROZEN_DOMAIN_CACHE_TTL_SEC
-        ]
-        if stale:
-            cur.execute(
-                "SELECT domain_id FROM domain_state "
-                "WHERE domain_id = ANY(%s) AND discovery_frozen = TRUE",
-                (stale,),
-            )
-            frozen_now = {row[0] for row in cur.fetchall()}
-            for did in stale:
-                cache[did] = (did in frozen_now, now)
-        return {did for did in domain_ids if cache[did][0]}
+        with self._frozen_cache_lock:
+            now = time.monotonic()
+            cache = self._frozen_cache
+            # Expired entries are replacements, not additional cache keys.
+            # Invalidate before selecting stale ids so every requested id is refilled.
+            if len(cache) + sum(did not in cache for did in domain_ids) > FROZEN_DOMAIN_CACHE_MAX:
+                cache.clear()
+            stale = [
+                did for did in domain_ids
+                if did not in cache or now - cache[did][1] >= FROZEN_DOMAIN_CACHE_TTL_SEC
+            ]
+            if stale:
+                cur.execute(
+                    "SELECT domain_id FROM domain_state "
+                    "WHERE domain_id = ANY(%s) AND discovery_frozen = TRUE",
+                    (stale,),
+                )
+                frozen_now = {row[0] for row in cur.fetchall()}
+                for did in stale:
+                    cache[did] = (did in frozen_now, now)
+            return {did for did in domain_ids if cache[did][0]}
 
     def _score_new_links(self, urls: list[str]) -> tuple[dict[str, float], datetime | None]:
         if not urls:
