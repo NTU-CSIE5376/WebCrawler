@@ -9,10 +9,10 @@ from unittest.mock import patch
 
 import joblib
 
-from containers.scheduler_ingest.ingestor import db_ops as ingest_db_ops
+from containers.scheduler_ingest.ingestor.libs import db_ops as ingest_db_ops
 from containers.scheduler_ingest.ingestor.libs import config as ingest_main
 from containers.scheduler_ingest.ingestor import write_time_rescore as wtr
-from containers.scheduler_ingest.ingestor.db_ops import IngestDB
+from containers.scheduler_ingest.ingestor.libs.db_ops import IngestDB
 from tests.test_mgl_pself_v2_runtime import _synthetic_artifact
 
 P = "https://a.com/"
