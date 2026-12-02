@@ -92,6 +92,21 @@ this interval during normal operation; it does not make additive writes exactly
 once. `IngestionDatabase` does not automatically retry a failed commit
 acknowledgment.
 
+## Discovery database concurrency
+
+Set `discovery_ingestor.database.max_in_flight_batches` in `ingest.yaml`
+to tune parallel writes per discovery owner. The default is `1` for
+synchronous writes. Try `2` and then `4` to overlap transactions on
+different shards. Each transaction uses a separate pooled connection,
+and batches for the same shard still commit in submission order. The
+existing shard lock continues to coordinate discovery and content.
+
+The discovery Arrow buffer budget counts both waiting and in-flight batches.
+Python row and database-driver working memory can add to that estimate. A
+checkpoint advances only when the folder has been scanned and all pending
+writes have succeeded. A failed batch leaves its input eligible for replay
+under the existing at-least-once rules.
+
 ## Rollout and rollback
 
 1. Stop the combined ingestor for a worker ID after it finishes/checkpoints its
