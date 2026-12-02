@@ -107,6 +107,33 @@ checkpoint advances only when the folder has been scanned and all pending
 writes have succeeded. A failed batch leaves its input eligible for replay
 under the existing at-least-once rules.
 
+## Dedicated discovery shards
+
+Set `discovery_ingestor.per_shard_workers: true` to run one process and one
+database connection per discovery shard. The coordinator reads the existing
+owner-level Parquet folders once and atomically publishes shard-specific copies
+under the discovery checkpoint's adjacent `.shards/input` directory. It holds at
+most four staged folders per owner and deletes each after all shards commit.
+Allow disk space for these copies and budget for the additional process RSS.
+
+Each process can read and aggregate while its own write is in flight. The
+owner's Arrow buffer budget and URL filter cache are divided among the shards.
+Audit logs go into shard-specific subdirectories. The different cache eviction
+order can change which repeat observations produce audit events.
+
+`discovery_ingestor.database.hosts` can list YSQL endpoints used by dedicated
+shards. The worker keeps the configured DSN's credentials, port, and options and
+selects the endpoint by shard ID. An empty list uses the configured DSN directly.
+`max_in_flight_batches` controls the shared mode. Dedicated mode keeps one
+ordered transaction per shard and has no owner-wide write limit.
+
+To return to shared mode, stop the discovery owner gracefully and wait for
+the staged folders to drain. The owner checkpoint only advances to progress
+committed by every shard. A failed or interrupted drain leaves an active marker
+that guards against restarting in shared mode before reconciling the shard
+checkpoints. A restart in dedicated mode retains the staged input and resumes
+from the shard checkpoints under the existing at-least-once rules.
+
 ## Rollout and rollback
 
 1. Stop the combined ingestor for a worker ID after it finishes/checkpoints its
