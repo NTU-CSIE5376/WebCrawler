@@ -13,8 +13,8 @@ from containers.scheduler_control.scorer.service import (
     GoldenDiscoveryRankerConfig,
     GoldenDiscoveryRankerService,
 )
-from containers.scheduler_ingest.ingestor import db_ops as ingest_db_ops
-from containers.scheduler_ingest.ingestor.db_ops import IngestDB
+from containers.scheduler_ingest.ingestor.discovery_ingestor import database as discovery_db
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
 from scripts import migrate_add_url_score_updated_at as migration
 from scripts import migrate_add_golden_rescore_index as rescore_migration
 
@@ -625,7 +625,7 @@ class _FakeLinkCursor:
 class GoldenDiscoveryIngestInlineScoringTest(unittest.TestCase):
     def test_new_links_are_inserted_with_inline_ranker_scores_when_enabled(self):
         ranker = _FakeInlineRanker()
-        db = IngestDB(Session=None, inline_ranker=ranker)
+        db = DiscoveryDatabase(Session=None, inline_ranker=ranker)
         cursor = _FakeLinkCursor(existing_urls={"https://example.com/b"})
         execute_values_calls = []
 
@@ -650,22 +650,20 @@ class GoldenDiscoveryIngestInlineScoringTest(unittest.TestCase):
             ),
         ]
 
-        def fake_execute_values(cur, sql, rows, page_size, fetch=False):
+        def fake_execute_values(cur, sql, rows, page_size, fetch=False, template=None):
             materialized_rows = list(rows)
             execute_values_calls.append((sql, materialized_rows, page_size, fetch))
+            cur.rowcount = len(materialized_rows)
             if fetch:
-                return [
-                    (row[0], row[0] not in cursor.existing_urls)
-                    for row in materialized_rows
-                ]
+                return [(row[0],) for row in materialized_rows]
             return None
 
-        with patch.object(ingest_db_ops, "execute_values", fake_execute_values):
-            result = db._bulk_links(cur=cursor, shard_id=3, items=records)
+        with patch.object(discovery_db, "execute_values", fake_execute_values):
+            result = db.write_shard(cur=cursor, shard_id=3, items=records)
 
         self.assertEqual(result, [(0, True), (1, False)])
         self.assertEqual(ranker.calls, [["https://example.com/a"]])
-        # _bulk_links first checks for frozen domains, then (because inline
+        # write_shard first checks for frozen domains, then (because inline
         # scoring is active) looks up which URLs already exist before scoring
         # only the new ones.
         self.assertIn("discovery_frozen = TRUE", cursor.executed[0][0])
@@ -675,18 +673,22 @@ class GoldenDiscoveryIngestInlineScoringTest(unittest.TestCase):
         self.assertTrue(current_fetch)
         self.assertIn("url_score, url_score_updated_at", current_sql)
         self.assertEqual(current_rows[0][3], 0.42)
-        self.assertEqual(current_rows[1][3], 0.0)
         self.assertIsNotNone(current_rows[0][4])
-        self.assertIsNone(current_rows[1][4])
 
-        history_sql, history_rows, _, history_fetch = execute_values_calls[1]
+        update_sql, update_rows, _, update_fetch = execute_values_calls[1]
+        self.assertFalse(update_fetch)
+        self.assertIn("UPDATE url_state_current_003", update_sql)
+        self.assertEqual(update_rows[0][:2], ("https://example.com/b", "https://example.com/"))
+        self.assertNotIn("url_score", update_sql)
+
+        history_sql, history_rows, _, history_fetch = execute_values_calls[2]
         self.assertFalse(history_fetch)
         self.assertIn("url_score, url_score_updated_at", history_sql)
         self.assertEqual(history_rows, [current_rows[0]])
 
     def test_new_links_fall_back_to_unscored_when_inline_ranker_times_out(self):
         ranker = _FakeInlineRanker()
-        db = IngestDB(
+        db = DiscoveryDatabase(
             Session=None,
             inline_ranker=ranker,
             inline_score_timeout_sec=0.0,
@@ -711,16 +713,13 @@ class GoldenDiscoveryIngestInlineScoringTest(unittest.TestCase):
                 return [(row[0], True) for row in materialized_rows]
             return None
 
-        with patch.object(ingest_db_ops, "execute_values", fake_execute_values):
-            result = db._bulk_links(cur=cursor, shard_id=3, items=records)
+        with patch.object(discovery_db, "execute_values", fake_execute_values):
+            result = db.write_shard(cur=cursor, shard_id=3, items=records)
 
         self.assertEqual(result, [(0, True)])
         self.assertEqual(ranker.calls, [])
-        # The frozen-domain guard still runs; with the inline timeout at 0 the
-        # scoring path's own existing-URL lookup is skipped, but _bulk_links
-        # always runs its own pre-upsert existing-URL check (xmax=0 isn't
-        # available on YSQL, so "newly inserted" is determined this way
-        # instead of via RETURNING ... xmax) — that's the second call.
+        # The existence lookup still routes inserts and updates when the
+        # scoring budget is zero. The other call checks frozen domains.
         self.assertEqual(len(cursor.executed), 2)
         self.assertIn("discovery_frozen = TRUE", cursor.executed[0][0])
         self.assertIn("SELECT url FROM", cursor.executed[1][0])
@@ -729,7 +728,7 @@ class GoldenDiscoveryIngestInlineScoringTest(unittest.TestCase):
         self.assertIsNone(current_rows[0][4])
 
     def test_new_links_remain_unscored_when_inline_ranker_is_disabled(self):
-        db = IngestDB(Session=None, inline_ranker=None)
+        db = DiscoveryDatabase(Session=None, inline_ranker=None)
         cursor = _FakeLinkCursor()
         execute_values_calls = []
         records = [
@@ -750,15 +749,12 @@ class GoldenDiscoveryIngestInlineScoringTest(unittest.TestCase):
                 return [(row[0], True) for row in materialized_rows]
             return None
 
-        with patch.object(ingest_db_ops, "execute_values", fake_execute_values):
-            result = db._bulk_links(cur=cursor, shard_id=3, items=records)
+        with patch.object(discovery_db, "execute_values", fake_execute_values):
+            result = db.write_shard(cur=cursor, shard_id=3, items=records)
 
         self.assertEqual(result, [(0, True)])
-        # No inline ranker, so the scoring path's own existing-URL lookup is
-        # skipped, but _bulk_links always runs its own pre-upsert
-        # existing-URL check (xmax=0 isn't available on YSQL, so "newly
-        # inserted" is determined this way instead of via RETURNING ...
-        # xmax) — so the cursor sees the frozen-domain guard plus that check.
+        # Discovery still checks frozen domains and routes inserts and updates
+        # when no inline ranker is configured.
         self.assertEqual(len(cursor.executed), 2)
         self.assertIn("discovery_frozen = TRUE", cursor.executed[0][0])
         self.assertIn("SELECT url FROM", cursor.executed[1][0])
