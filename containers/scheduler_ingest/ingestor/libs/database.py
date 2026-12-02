@@ -6,6 +6,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from threading import local
 from typing import Generic, TypeVar
 
 import psycopg2
@@ -98,17 +99,26 @@ class _TimedCursor:
 class IngestionDatabase(ABC, Generic[Result]):
     """Run a component's SQL in shared, retryable batch transactions."""
 
-    def __init__(self, Session=None, *, dsn: str | None = None):
+    def __init__(self, Session=None, *, dsn: str | None = None, pool_size: int = 1):
         self._engine = None
         if dsn is not None:
             self._engine = create_engine(
-                dsn, pool_pre_ping=True, pool_recycle=1800, pool_size=1, max_overflow=0,
+                dsn, pool_pre_ping=True, pool_recycle=1800, pool_size=pool_size, max_overflow=0,
                 connect_args={"keepalives": 1, "keepalives_idle": 30,
                               "keepalives_interval": 5, "keepalives_count": 5},
             )
             Session = sessionmaker(bind=self._engine, autoflush=False, future=True)
         self.Session = Session
-        self.timing_observer = None
+        # Parallel discovery transactions log into independent timing samples.
+        self._timing = local()
+
+    @property
+    def timing_observer(self):
+        return getattr(self._timing, "observer", None)
+
+    @timing_observer.setter
+    def timing_observer(self, observer):
+        self._timing.observer = observer
 
     def close(self) -> None:
         if self._engine is not None:
