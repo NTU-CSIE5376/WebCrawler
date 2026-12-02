@@ -1,11 +1,16 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
+from threading import Barrier, Event
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
+from containers.scheduler_ingest.ingestor.discovery_ingestor.main import _database
 from containers.scheduler_ingest.ingestor.discovery_ingestor.service import DiscoveryIngestor
 from containers.scheduler_ingest.ingestor.content_ingestor.service import ContentIngestor
+from containers.scheduler_ingest.ingestor.libs.config import discovery_batch_concurrency
 from containers.scheduler_ingest.ingestor.libs.trap_filter import TrapFilter, TrapFilterConfig
 from containers.scheduler_ingest.ingestor.libs.worker import Checkpoint, ShardWriter, exclusive
 from libs.ipc.folder_reader import Progress
@@ -90,6 +95,185 @@ def test_failures_keep_input_checkpoint_and_buffer(tmp_path):
     assert ck.progress.state['date'] is None
     assert svc.buffers[0]['inlink_count_approx'].to_pylist()==[1]
     assert list((tmp_path/"one").glob("*.parquet"))  # Durable input is retained.
+
+
+@pytest.mark.parametrize('concurrency', [2, 4])
+def test_discovery_bounds_parallel_shards_and_waits_for_commits(tmp_path, concurrency):
+    service, _, ck, _ = setup(tmp_path, distinct_url_limit=1, max_in_flight_batches=concurrency)
+    shard_ids = range(concurrency + 1)
+    path = folder(tmp_path, 'one', [link(f'https://example.test/{sid}', sid=sid) for sid in shard_ids])
+    started = Queue()
+    release = [Event() for _ in shard_ids]
+
+    def write(records):
+        shard = records[0]['shard_id']
+        started.put(shard)
+        assert release[shard].wait(timeout=10)
+        return [True]
+
+    service.db.process_batch.side_effect = write
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        processing = executor.submit(service.process_folder, path, '20261125', '0000')
+        try:
+            writing = {started.get(timeout=10) for _ in range(concurrency)}
+            processing.result(timeout=10)
+            assert started.empty()
+            assert not ck.progress.seen('20261125', '0000')
+            release[min(writing)].set()
+            service.in_flight[min(writing)][0].result(timeout=10)
+            service.flush_if_due()
+            assert started.get(timeout=10) == next(sid for sid in shard_ids if sid not in writing)
+            processing.result(timeout=10)
+            assert not ck.progress.seen('20261125', '0000')
+            assert service.buffered_bytes > 0  # Retained Arrow batches count toward the budget.
+        finally:
+            for event in release:
+                event.set()
+            processing.result(timeout=10)
+            service.close()
+    assert ck.progress.seen('20261125', '0000')
+    assert service.buffered_bytes == 0
+    assert service.stats.write.call_count == concurrency + 1
+
+
+def test_busy_discovery_shard_does_not_block_another_shard(tmp_path):
+    service, _, _, _ = setup(tmp_path, max_in_flight_batches=2, distinct_url_limit=1)
+    entered, release = Event(), Event()
+    started = Queue()
+
+    def write(records):
+        url = records[0]['url']
+        started.put(url)
+        if url.endswith('/first'):
+            entered.set()
+            assert release.wait(timeout=10)
+        return [False]
+
+    service.db.process_batch.side_effect = write
+    add(service, link('https://example.test/first'))
+    assert entered.wait(timeout=10)
+    assert started.get(timeout=10).endswith('/first')
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        def submit():
+            add(service, link('https://example.test/second'))
+            add(service, link('https://example.test/other', sid=1))
+
+        feeding = executor.submit(submit)
+        try:
+            feeding.result(timeout=10)
+            assert started.get(timeout=10).endswith('/other')
+            assert started.empty()
+            assert service.sealed_bytes > 0
+        finally:
+            release.set()
+            feeding.result(timeout=10)
+            service.close()
+    assert started.get(timeout=10).endswith('/second')
+
+
+def test_discovery_age_checkpoint_can_advance_with_new_writes_pending(tmp_path):
+    service, _, checkpoint, clock = setup(tmp_path, max_in_flight_batches=2, distinct_url_limit=2)
+    old_release, new_release = Event(), Event()
+    started = Queue()
+
+    def write(records):
+        shard = records[0]['shard_id']
+        started.put(shard)
+        if shard == 0:
+            assert old_release.wait(timeout=10)
+        else:
+            assert new_release.wait(timeout=10)
+        return [False] * len(records)
+
+    service.db.process_batch.side_effect = write
+    first = folder(tmp_path, 'one', [link(sid=0)])
+    second = folder(tmp_path, 'two', [
+        link('https://example.test/new1', sid=1), link('https://example.test/new2', sid=1),
+    ])
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        def feed():
+            service.process_folder(first, '20261125', '0000')
+            clock[0] = 600
+            service.flush_if_due()
+            service.process_folder(second, '20261125', '0010')
+
+        feeding = executor.submit(feed)
+        try:
+            feeding.result(timeout=10)
+            assert {started.get(timeout=10), started.get(timeout=10)} == {0, 1}
+            assert not checkpoint.progress.seen('20261125', '0000')
+            old_release.set()
+            service.in_flight[0][0].result(timeout=10)
+            service.flush_if_due()
+            assert checkpoint.progress.seen('20261125', '0000')
+            assert not checkpoint.progress.seen('20261125', '0010')
+        finally:
+            old_release.set()
+            new_release.set()
+            feeding.result(timeout=10)
+            service.close()
+    assert checkpoint.progress.seen('20261125', '0010')
+
+
+def test_discovery_parallel_failure_retains_checkpoint(tmp_path):
+    service, _, ck, _ = setup(tmp_path, max_in_flight_batches=2)
+    service.process_folder(folder(tmp_path, 'one', [link(sid=0), link(sid=1)]), '20261125', '0000')
+    barrier = Barrier(2)
+
+    def write(records):
+        barrier.wait(timeout=10)
+        if records[0]['shard_id'] == 0:
+            raise RuntimeError('write failed')
+        return [True]
+
+    service.db.process_batch.side_effect = write
+    with pytest.raises(RuntimeError, match='write failed'):
+        service.close()
+    assert service.db.process_batch.call_count == 2
+    assert not ck.progress.seen('20261125', '0000')
+
+
+def test_discovery_in_flight_bytes_apply_backpressure(tmp_path):
+    service, _, _, _ = setup(tmp_path, max_in_flight_batches=4, max_buffer_bytes=1)
+    writing, release = Event(), Event()
+
+    def write(records):
+        writing.set()
+        assert release.wait(timeout=10)
+        return [False]
+
+    service.db.process_batch.side_effect = write
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        processing = executor.submit(add, service, link())
+        try:
+            assert writing.wait(timeout=10)
+            assert not processing.done()
+        finally:
+            release.set()
+            processing.result(timeout=10)
+            service.close()
+    assert service.buffered_bytes == 0
+
+
+@pytest.mark.parametrize('count', [1, 2, 4])
+def test_discovery_pool_matches_configured_concurrency(count, monkeypatch):
+    monkeypatch.delenv('GOLDEN_DISCOVERY_RANKER_V1_INGEST_INLINE_ENABLED', raising=False)
+    config = {'discovery_ingestor': {'database': {'max_in_flight_batches': count}}}
+    db = _database('postgresql+psycopg2://localhost/crawler_test', config)
+    try:
+        assert db._engine.pool.size() == count
+        assert db._engine.pool.checkedout() == 0
+    finally:
+        db.close()
+
+
+def test_discovery_concurrency_configuration():
+    assert discovery_batch_concurrency({}) == 1
+    for count in (1, 2, 4):
+        assert discovery_batch_concurrency({'database': {'max_in_flight_batches': count}}) == count
+    for count in (0, 5, True, 2.5, '2'):
+        with pytest.raises(ValueError, match='max_in_flight_batches'):
+            discovery_batch_concurrency({'database': {'max_in_flight_batches': count}})
 
 
 def test_filter_normalizes_before_aggregation_and_never_filters_results(tmp_path):

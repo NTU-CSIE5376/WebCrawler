@@ -166,6 +166,13 @@ def _inline_score_batch_size(raw: dict[str, Any]) -> int:
     )
 
 
+def discovery_batch_concurrency(settings: dict) -> int:
+    count = settings.get("database", {}).get("max_in_flight_batches", 1)
+    if type(count) is not int or not 1 <= count <= 4:
+        raise ValueError("discovery_ingestor.database.max_in_flight_batches must be an integer from 1 to 4")
+    return count
+
+
 def _load_trap_filter(raw: dict[str, Any], ingestor_id: int) -> TrapFilter | None:
     """Build the trap filter from the optional `trap_filter` block.
 
