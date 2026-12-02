@@ -12,7 +12,7 @@ import pyarrow.compute as pc
 
 from libs.ipc.parquet import read_parquet_batches, routed_files
 from ..libs.database import MAX_URL_LEN
-from .aggregation import aggregate_discoveries
+from .aggregation import ShardBuffer
 
 LOGGER = logging.getLogger("discovery_ingestor")
 FILTER_CACHE_CAPACITY = 65536
@@ -51,7 +51,7 @@ class DiscoveryIngestor:
         self.pending_by_epoch = Counter()
         self.checkpoint_fences = deque()
         self.sealed_bytes = 0
-        self.buffers = {}  # One compact Arrow table per shard, never URL dictionaries.
+        self.buffers = {}  # One staged Arrow buffer per shard.
         self.buffered_bytes = 0
         self.materialize_seconds = 0.0
         self.filter_cache = pa.Table.from_batches([],schema=_FILTER_CACHE_SCHEMA)
@@ -90,7 +90,7 @@ class DiscoveryIngestor:
             candidates = table.select(['url','domain_id','shard_id','discovered_from']).take(first['__row_min'])
             urls = candidates['url']
             buffered = pa.chunked_array([chunk for pending in self.buffers.values()
-                                        for chunk in pending['url'].chunks],type=pa.string())
+                                        for chunk in pending.urls()],type=pa.string())
             accepted = pc.is_in(urls,value_set=buffered)
             cache_index = pc.index_in(urls,value_set=self.filter_cache['url'])
             cached = pc.take(self.filter_cache['normalized_url'],cache_index)
@@ -146,26 +146,31 @@ class DiscoveryIngestor:
             if incoming.num_rows == 0:
                 continue
             incoming = incoming.append_column('__inputs', pa.repeat(pa.scalar(1, type=pa.int64()), incoming.num_rows))
-            previous = self.buffers.get(sid)
-            combined = pa.concat_tables([previous, incoming]) if previous is not None else incoming
             started = time.perf_counter()
-            self.buffers[sid] = aggregate_discoveries(combined)
+            if sid not in self.buffers:
+                self.buffers[sid] = ShardBuffer()
+            self.buffers[sid].append(incoming)
             self.aggregation_seconds += time.perf_counter()-started
             self._measure_buffers()
             if self.oldest_pending_at is None:
                 self.oldest_pending_at = self.clock()
-            while sid in self.buffers and self.buffers[sid].num_rows >= self.limit:
+            while sid in self.buffers:
+                started = time.perf_counter()
+                ready = self.buffers[sid].reaches(self.limit)
+                self.aggregation_seconds += time.perf_counter()-started
+                if not ready:
+                    break
                 self.flush_shard(sid, 'count', self.limit)
             while self.buffered_bytes >= self.max_bytes:
                 if self.in_flight:
                     self._wait_for_write()
                 else:
-                    largest = max(self.buffers, key=lambda key:self.buffers[key].get_total_buffer_size())
+                    largest = max(self.buffers, key=lambda key:self.buffers[key].size)
                     self.flush_shard(largest, 'bytes')
             self._dispatch_ready()
 
     def _measure_buffers(self):
-        self.buffered_bytes = self.sealed_bytes + sum(table.get_total_buffer_size() for table in self.buffers.values())
+        self.buffered_bytes = self.sealed_bytes + sum(buffer.size for buffer in self.buffers.values())
 
     def _write_batch(self, sid, batch, reason):
         started = time.perf_counter()
@@ -235,7 +240,9 @@ class DiscoveryIngestor:
 
     def flush_shard(self, sid, reason, rows=None):
         self._reap_completed_writes()
-        table = self.buffers[sid]
+        started = time.perf_counter()
+        table = self.buffers[sid].compact()
+        self.aggregation_seconds += time.perf_counter()-started
         batch = table.slice(0, rows) if rows is not None else table
         if self.executor is None:
             self._record_write(self._write_batch(sid, batch, reason))
@@ -247,7 +254,7 @@ class DiscoveryIngestor:
         if batch.num_rows == table.num_rows:
             del self.buffers[sid]
         else:
-            self.buffers[sid] = table.slice(batch.num_rows)
+            self.buffers[sid] = ShardBuffer(table.slice(batch.num_rows))
         self._measure_buffers()
         self._dispatch_ready()
         self._checkpoint_if_empty()
@@ -294,7 +301,7 @@ class DiscoveryIngestor:
         self._checkpoint_if_empty()
         LOGGER.info('discovery_ingest.folder_scanned', extra={'event':'discovery_ingest.folder_scanned',
                     'folder':str(folder), 'input_records':records,
-                    'buffered_distinct_urls':sum(table.num_rows for table in self.buffers.values()),
+                    'buffered_distinct_urls':sum(buffer.distinct_count() for buffer in self.buffers.values()),
                     'buffered_bytes':self.buffered_bytes, 'duration_s':round(self.clock()-started, 3)})
 
     def close(self):
