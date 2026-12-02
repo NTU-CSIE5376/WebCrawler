@@ -73,7 +73,8 @@ def main() -> None:
         per_domain_url_cap=int(offerer.get("per_domain_url_cap", 100)),
         stats_dir=str(offerer.get("stats_dir", "/data/ipc/stats")),
         job_api_url=str(offerer.get("job_api_url", "")),
-        max_outstanding_job_urls=int(offerer.get("max_outstanding_job_urls", 16384)),
+        job_api_max_urls=int(offerer.get("job_api_max_urls", 10000)),
+        max_outstanding_job_urls=int(offerer.get("max_outstanding_job_urls", 100000)),
         job_allocation_method=str(offerer.get("job_allocation_method", "mip")),
         job_planning_horizon_sec=float(offerer.get("job_planning_horizon_sec", 60)),
         job_probe_urls=int(offerer.get("job_probe_urls", 8)),
@@ -81,8 +82,7 @@ def main() -> None:
         job_mip_time_limit_sec=float(offerer.get("job_mip_time_limit_sec", 1)),
         peek_multiplier=int(offerer.get("peek_multiplier", 3)),
         peek_hard_cap=int(offerer.get("peek_hard_cap", 1000)),
-        job_url_budget=int(offerer.get("job_url_budget", 10000)),
-        job_domain_slots=int(offerer.get("job_domain_slots", 16)),
+        job_url_budget=int(offerer.get("job_url_budget", 50000)),
     )
 
     OffererService(cfg, deriv, selector).run_forever()
