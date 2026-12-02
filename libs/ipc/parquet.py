@@ -97,14 +97,18 @@ def routed_files(folder, kind):
                       if path.suffix == '.parquet' and path.name.startswith(kind+'-'))
 
 
-def read_parquet_batches(path, kind, *, metadata_only=False, batch_records=16384):
+def read_parquet_batches(path, kind, *, metadata_only=False, batch_records=16384, preserve_row_groups=False):
     if batch_records <= 0:
         raise ValueError('Parquet batch records must be positive')
     columns = CONTENT_METADATA_COLUMNS if kind == 'content' and metadata_only else None
     with pq.ParquetFile(path) as source:
         if not source.schema_arrow.equals(ROUTED_SCHEMAS[kind], check_metadata=False):
             raise ValueError(f'incompatible {kind} Parquet schema: {path}')
-        yield from source.iter_batches(batch_size=batch_records, columns=columns, use_threads=False)
+        groups = ([index] for index in range(source.num_row_groups)) if preserve_row_groups else (None,)
+        for group in groups:
+            yield from source.iter_batches(
+                batch_size=batch_records, columns=columns, row_groups=group, use_threads=False
+            )
 
 
 def read_routed_records(folder, kind, *, metadata_only=False):
