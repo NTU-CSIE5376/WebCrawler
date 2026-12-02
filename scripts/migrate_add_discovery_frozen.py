@@ -5,11 +5,11 @@ Migration: add `domain_state.discovery_frozen`.
 Frontier budgeting needs a per-domain switch the ingest path can read cheaply
 to decide whether to keep inserting newly discovered links. A boolean on
 `domain_state` (one row per eTLD+1) is enough: the GC service maintains it
-(see containers/scheduler_control/gc), the ingestor's `_bulk_links` reads it.
+(see containers/scheduler_control/gc), the discovery ingestor reads it.
 
 PG 11+ adds a column with a constant DEFAULT as metadata only, so this does
-not rewrite the ~5.6M-row table. No index is added: `_bulk_links` looks the
-flag up by `domain_id = ANY(...)`, which already uses the primary key.
+not rewrite the ~5.6M-row table. The discovery ingestor looks up the flag by
+`domain_id = ANY(...)`, which already uses the primary key.
 
 Usage:
     scripts/migrate_add_discovery_frozen.py             # dry-run
