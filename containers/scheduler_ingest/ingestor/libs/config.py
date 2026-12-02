@@ -173,7 +173,7 @@ def discovery_batch_concurrency(settings: dict) -> int:
     return count
 
 
-def _load_trap_filter(raw: dict[str, Any], ingestor_id: int) -> TrapFilter | None:
+def _load_trap_filter(raw: dict[str, Any], ingestor_id: int, *, shard_id: int | None = None) -> TrapFilter | None:
     """Build the trap filter from the optional `trap_filter` block.
 
     Every key defaults to the reviewed rollout (#105), so a host that keeps its
@@ -190,6 +190,9 @@ def _load_trap_filter(raw: dict[str, Any], ingestor_id: int) -> TrapFilter | Non
         )
         return None
     log_dir_template = tf.get("log_dir_template", TRAP_LOG_DIR_TEMPLATE)
+    log_dir = log_dir_template.format(id=ingestor_id) if log_dir_template else None
+    if log_dir and shard_id is not None:
+        log_dir = str(Path(log_dir) / f"shard_{shard_id:03d}")
     cfg = TrapFilterConfig(
         enabled=True,
         normalize=bool(tf.get("normalize", True)),
@@ -198,7 +201,7 @@ def _load_trap_filter(raw: dict[str, Any], ingestor_id: int) -> TrapFilter | Non
         ),
         shadow_normalize=bool(tf.get("shadow_normalize", True)),
         drop=bool(tf.get("drop", True)),
-        log_dir=log_dir_template.format(id=ingestor_id) if log_dir_template else None,
+        log_dir=log_dir,
         audit_batch_size=int(tf.get("audit_batch_size", TrapFilterConfig.audit_batch_size)),
         audit_max_buffer_bytes=int(tf.get("audit_max_buffer_bytes", TrapFilterConfig.audit_max_buffer_bytes)),
         audit_flush_interval_seconds=float(tf.get("audit_flush_interval_seconds", TrapFilterConfig.audit_flush_interval_seconds)),
