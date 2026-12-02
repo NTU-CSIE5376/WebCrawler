@@ -6,7 +6,7 @@ import random
 import pytest
 
 import pyarrow as pa
-from containers.scheduler_ingest.ingestor.discovery_ingestor.aggregation import aggregate_discoveries
+from containers.scheduler_ingest.ingestor.discovery_ingestor.aggregation import ShardBuffer, aggregate_discoveries
 from containers.scheduler_ingest.tests.helpers.parquet_records import columns
 from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
 from containers.scheduler_ingest.ingestor.libs.trap_filter import TrapFilter, TrapFilterConfig, read_audit_log
@@ -68,13 +68,37 @@ def test_columnar_aggregation_preserves_metadata_and_compaction_order():
     for sid in (0,1):
         expected.extend(DiscoveryDatabase.aggregate_links([r for r in records if r['shard_id']==sid]))
     previous = None
+    staged = ShardBuffer()
     for start in range(0,len(records),37):
         table = pa.Table.from_batches([columns(records[start:start+37])['discovery']])
         table = table.append_column('__inputs',pa.repeat(pa.scalar(1,type=pa.int64()),table.num_rows))
         previous = aggregate_discoveries(pa.concat_tables([previous,table]) if previous is not None else table)
+        staged.append(table)
+        assert staged.compact().equals(previous)
     actual = previous.drop(['__inputs']).to_pylist()
     assert sorted(actual,key=lambda r:(r['shard_id'],r['url'])) == sorted(expected,key=lambda r:(r['shard_id'],r['url']))
     assert sum(previous['__inputs'].to_pylist()) == len(records)
+
+
+def test_staged_aggregation_preserves_distinct_count_flush_boundaries(tmp_path):
+    service, batches, _, _ = setup(tmp_path, distinct_url_limit=4)
+    previous = None
+    expected = []
+    for urls in (('a', 'b', 'a'), ('b', 'c'), ('a', 'c'), ('d', 'e', 'a'), ('b', 'a', 'e', 'f')):
+        records = [link(f'https://example.test/{url}', anchor_text=f'anchor/{i}') for i, url in enumerate(urls)]
+        incoming = columns(records)['discovery']
+        service.add_batch(incoming)
+        table = pa.Table.from_batches([incoming])
+        table = table.append_column('__inputs', pa.repeat(pa.scalar(1, type=pa.int64()), table.num_rows))
+        previous = aggregate_discoveries(pa.concat_tables([previous, table]) if previous is not None else table)
+        while previous.num_rows >= service.limit:
+            expected.append(previous.slice(0, service.limit).drop(['__inputs']).to_pylist())
+            previous = previous.slice(service.limit)
+        assert batches == expected
+    service.close()
+    if previous.num_rows:
+        expected.append(previous.drop(['__inputs']).to_pylist())
+    assert batches == expected
 
 
 def test_columnar_counter_overflow_fails_instead_of_wrapping():

@@ -93,7 +93,7 @@ def test_failures_keep_input_checkpoint_and_buffer(tmp_path):
     svc.db.process_batch.side_effect=RuntimeError('write failed')
     with pytest.raises(RuntimeError,match='write failed'):svc.close()
     assert ck.progress.state['date'] is None
-    assert svc.buffers[0]['inlink_count_approx'].to_pylist()==[1]
+    assert svc.buffers[0].compact()['inlink_count_approx'].to_pylist()==[1]
     assert list((tmp_path/"one").glob("*.parquet"))  # Durable input is retained.
 
 
