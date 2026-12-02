@@ -28,6 +28,7 @@ offerer:
   job_probe_urls: 8
   job_overload_penalty: 0.2
   job_mip_time_limit_sec: 1
+  job_demand_query_workers: 1  # Parallel per-shard frontier queries per offerer.
 
   # Maximum new URLs per API planning cycle, across all domains.
   job_url_budget: 50000
