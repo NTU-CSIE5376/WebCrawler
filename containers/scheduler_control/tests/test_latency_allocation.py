@@ -13,8 +13,7 @@ def stats(latency,parallel=1,samples=60):
 
 def solve(rows,pending=None,performance=None,**options):
     return allocate_jobs(rows,pending or {},performance or {},url_budget=options.pop('url_budget',200),
-        domain_slots=options.pop('domain_slots',16),per_domain_cap=options.pop('per_domain_cap',512),
-        max_active_domains=options.pop('max_active_domains',16),**options)
+        max_active_domains=options.pop('max_active_domains',200),**options)
 
 
 @pytest.mark.parametrize('method',['mip','greedy'])
@@ -37,10 +36,18 @@ def test_existing_backlog_is_penalized_without_infeasibility():
     assert info['method']=='mip'
 
 
-def test_domain_limit_frontier_and_batch_limits_are_hard():
-    plan,_=solve([candidate(1,10,3),candidate(2,9,100)],domain_slots=1,per_domain_cap=5,url_budget=20)
-    assert len(plan)==1 and sum(plan.values())<=5
-    assert plan.get(1,0)<=3
+@pytest.mark.parametrize('method', ['mip', 'greedy'])
+def test_valuable_domain_can_take_entire_refill(method):
+    plan,_=solve([candidate(1,10),candidate(2,0.1)], performance={1:stats(1, parallel=10)},
+                 url_budget=400, method=method)
+    assert plan == {1: 400}
+
+
+@pytest.mark.parametrize('method', ['mip', 'greedy'])
+def test_refill_can_use_more_than_sixteen_domains_with_limited_frontiers(method):
+    rows = [candidate(key, 1, available=3) for key in range(1, 21)]
+    plan,_=solve(rows, url_budget=100, method=method)
+    assert plan == {key: 3 for key in range(1, 21)}
 
 
 def test_existing_domains_can_refill_when_no_new_domain_slots_remain():
@@ -49,13 +56,13 @@ def test_existing_domains_can_refill_when_no_new_domain_slots_remain():
 
 
 def test_unknown_domains_get_bounded_exploratory_work():
-    plan,info=solve([candidate(1,10)],url_budget=2048,per_domain_cap=512)
+    plan,info=solve([candidate(1,10)],url_budget=2048)
     assert info['targets']['1']==8
     assert 8<plan[1]<512
 
 
-def test_mip_improves_domain_choice_over_marginal_greedy():
+def test_mip_is_at_least_as_good_as_marginal_greedy():
     rows=[candidate(1,10,1),candidate(2,9,100)]
-    greedy,g=solve(rows,domain_slots=1,method="greedy")
-    mip,m=solve(rows,domain_slots=1)
+    greedy,g=solve(rows,max_active_domains=1,method="greedy")
+    mip,m=solve(rows,max_active_domains=1)
     assert m['method']=='mip' and m['objective']>=g['objective']

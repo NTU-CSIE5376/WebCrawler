@@ -7,27 +7,27 @@ import time
 log = logging.getLogger('offerer')
 
 
-def allocate_jobs(candidates, pending, performance, *, url_budget, domain_slots,
-                  per_domain_cap, max_active_domains, horizon_sec=60, probe_urls=8,
+def allocate_jobs(candidates, pending, performance, *, url_budget,
+                  max_active_domains, horizon_sec=60, probe_urls=8,
                   overload_penalty=.2, method='mip', solve_seconds=1):
     """Observed capacity is a target, never a hard bound on the URL allocation.
 
     max sum(v*x + exploration_bonus*y) - lambda*(s1+4*s2+16*s3)
     p+x <= target+s1+s2+s3; 0<=s1,s2<=target; s3>=0.
-    Hard bounds: available frontier, batch/global URL budget, and domain slots.
+    Hard bounds: available frontier, refill URL budget, and active-domain inventory.
     """
     if method not in ('mip', 'greedy'):
         raise ValueError('Job allocation must be mip or greedy')
     unique = {c.domain_id:c for c in reversed(list(candidates))
               if math.isfinite(c.allocation_value) and c.allocation_value>0}
     rows = sorted(unique.values(), key=lambda c:(-c.allocation_value,c.domain_id))
-    rows = [c for c in rows if min(per_domain_cap,c.available_urls if c.available_urls is not None else per_domain_cap)>0]
-    if not rows or url_budget<=0 or domain_slots<=0:
+    rows = [c for c in rows if c.available_urls is None or c.available_urls > 0]
+    if not rows or url_budget <= 0:
         return {},dict(method='none',elapsed_ms=0,targets={})
     scale = max(c.allocation_value for c in rows)
     caps=[];targets=[];bonuses=[]
     for c in rows:
-        caps.append(min(per_domain_cap,c.available_urls if c.available_urls is not None else per_domain_cap))
+        caps.append(url_budget if c.available_urls is None else min(url_budget, c.available_urls))
         stats=performance.get(c.domain_id,{})
         latency=stats.get('service_latency_sec',0);parallel=stats.get('observed_parallelism',0);n=stats.get('samples',0)
         valid=all(isinstance(v,(int,float)) and math.isfinite(v) and v>0 for v in (latency,parallel,n))
@@ -57,7 +57,8 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, domain_slots,
         neg,i=heapq.heappop(heap);c=rows[i];count=plan.get(c.domain_id,0)
         if neg>=0:break
         if count==0:
-            if len(plan)>=domain_slots or (c.domain_id not in active and added_new>=free_new):continue
+            if c.domain_id not in active and added_new >= free_new:
+                continue
             added_new+=int(c.domain_id not in active)
         plan[c.domain_id]=count+1;remaining-=1
         if count+1<caps[i]:heapq.heappush(heap,(-marginal(i,count+1),i))
@@ -67,16 +68,16 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, domain_slots,
             import numpy as np
             from scipy.optimize import Bounds,LinearConstraint,milp
             from scipy.sparse import lil_matrix
-            n=len(rows);matrix=lil_matrix((3+3*n,5*n));lower=np.full(3+3*n,-np.inf);upper=np.zeros(3+3*n)
-            matrix[0,:n]=1;upper[0]=url_budget;matrix[1,n:2*n]=1;upper[1]=domain_slots
+            n=len(rows);matrix=lil_matrix((2+3*n,5*n));lower=np.full(2+3*n,-np.inf);upper=np.zeros(2+3*n)
+            matrix[0,:n]=1;upper[0]=url_budget
             for i,c in enumerate(rows):
-                matrix[2,n+i]=int(c.domain_id not in active)
-                matrix[3+3*i,i]=1;matrix[3+3*i,n+i]=-caps[i]
-                matrix[4+3*i,n+i]=1;matrix[4+3*i,i]=-1
-                matrix[5+3*i,i]=1
-                for band in range(3):matrix[5+3*i,(2+band)*n+i]=-1
-                upper[5+3*i]=targets[i]-pending.get(c.domain_id,0)
-            upper[2]=free_new
+                matrix[1,n+i]=int(c.domain_id not in active)
+                matrix[2+3*i,i]=1;matrix[2+3*i,n+i]=-caps[i]
+                matrix[3+3*i,n+i]=1;matrix[3+3*i,i]=-1
+                matrix[4+3*i,i]=1
+                for band in range(3):matrix[4+3*i,(2+band)*n+i]=-1
+                upper[4+3*i]=targets[i]-pending.get(c.domain_id,0)
+            upper[1]=free_new
             costs=[-c.allocation_value/scale for c in rows]+[-b for b in bonuses]+[overload_penalty]*n+[4*overload_penalty]*n+[16*overload_penalty]*n
             result=milp(c=costs,integrality=[1]*(2*n)+[0]*(3*n),
                         bounds=Bounds(np.zeros(5*n),caps+[1]*n+targets+targets+[np.inf]*n),
@@ -87,7 +88,7 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, domain_slots,
                 amounts=[int(round(x)) for x in result.x[:n]]
                 proposed={c.domain_id:x for c,x in zip(rows,amounts) if x>0}
                 if (all(0<=x<=cap for x,cap in zip(amounts,caps)) and sum(amounts)<=url_budget
-                    and len(proposed)<=domain_slots and sum(key not in active for key in proposed)<=free_new
+                    and sum(key not in active for key in proposed)<=free_new
                     and objective(proposed)>=objective(baseline)-1e-7):
                     plan=proposed;used='mip'
             if used!='mip':log.warning('offer.job_mip_fallback',extra={'event':'offer.job_mip_fallback','solver_status':status})
