@@ -569,31 +569,37 @@ class GoldenDiscoveryRankerSteeringTest(unittest.TestCase):
         # with the TTL OR-branch (and its interval param) dropped entirely.
         # Emitting `< NOW() - interval '0'` instead would match every
         # already-scored row and re-score the whole pool on every pass.
-        cursor = _FakeCursor()
-        service = GoldenDiscoveryRankerService(
-            cfg=GoldenDiscoveryRankerConfig(
-                total_shards=256,
-                num_workers=1,
-                worker_id=0,
-                batch_size=100,
-                scan_interval_sec=60,
-                max_batches_per_shard=1,
-                domain_priority_steering_enabled=True,
-                rescore_ttl_days=0,
-                min_age_days=3,
-            ),
-            Session=_FakeScorerSessionFactory(cursor),
-            scorer=_FakeScorer(),
-        )
+        # Checked for both claims: the per-domain one (kill switch) and the
+        # default single pass over the shard's unscored rows.
+        expected = {False: (3, 100, 2, 100), True: (3, 100)}
+        for single_pass, params in expected.items():
+            with self.subTest(unscored_single_pass_claim=single_pass):
+                cursor = _FakeCursor()
+                service = GoldenDiscoveryRankerService(
+                    cfg=GoldenDiscoveryRankerConfig(
+                        total_shards=256,
+                        num_workers=1,
+                        worker_id=0,
+                        batch_size=100,
+                        scan_interval_sec=60,
+                        max_batches_per_shard=1,
+                        domain_priority_steering_enabled=True,
+                        rescore_ttl_days=0,
+                        min_age_days=3,
+                        unscored_single_pass_claim=single_pass,
+                    ),
+                    Session=_FakeScorerSessionFactory(cursor),
+                    scorer=_FakeScorer(),
+                )
 
-        with patch.object(scorer_service, "execute_values", lambda *a, **kw: None):
-            service._score_batch(2)
+                with patch.object(scorer_service, "execute_values", lambda *a, **kw: None):
+                    service._score_batch(2)
 
-        select_sql, select_params = cursor.executed[1]
-        self.assertIn("u.url_score_updated_at IS NULL", select_sql)
-        self.assertNotIn("OR u.url_score_updated_at <", select_sql)
-        # TTL param dropped; retain the two limits and shard gate.
-        self.assertEqual(select_params, (3, 100, 2, 100))
+                select_sql, select_params = cursor.executed[1]
+                self.assertIn("u.url_score_updated_at IS NULL", select_sql)
+                self.assertNotIn("OR u.url_score_updated_at <", select_sql)
+                # TTL param dropped; min_age, limits (and the shard gate per domain).
+                self.assertEqual(select_params, params)
 
 
 class _FakeInlineRanker:

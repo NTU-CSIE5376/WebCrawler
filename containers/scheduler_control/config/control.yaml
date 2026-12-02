@@ -158,3 +158,14 @@ golden_discovery_ranker_v1:
   #     v2. Env: GOLDEN_DISCOVERY_RANKER_V1_SCORE_CHANGE_MIN_DLOGIT. 0 = always write.
   # rescore_before: "2026-12-01T00:00:00+00:00"
   # score_change_min_dlogit: 0.1
+  # unscored_single_pass_claim (optional, default true): in unscored_only mode
+  # (rescore_ttl_days 0, no rescore_before) with steering on, claim the shard's
+  # oldest never-scored rows of ANY domain with one first_seen-ordered read of
+  # the partial unscored index (stops after batch_size rows). The per-domain
+  # claim rereads the whole unscored backlog once per domain_score > 0 domain
+  # and hits statement_timeout once a shard has ~30k unscored rows. Startup logs
+  # unscored_single_pass_claim.enabled / .disabled (reason config, mode_ttl,
+  # mode_before or steering_disabled); score_batch logs
+  # query_variant=unscored_single_pass_v1. Kill switch:
+  # GOLDEN_DISCOVERY_RANKER_V1_UNSCORED_SINGLE_PASS_CLAIM=false.
+  # unscored_single_pass_claim: true

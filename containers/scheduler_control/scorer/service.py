@@ -66,6 +66,20 @@ class GoldenDiscoveryRankerConfig:
     score_change_min_dlogit: float = 0.0
     # Per SQL statement, local to the scoring transaction.
     statement_timeout_sec: int = 30
+    #   unscored_single_pass_claim: in unscored_only mode (no rescore_before,
+    #     rescore_ttl_days 0) on the steering path, find candidates with one
+    #     first_seen-ordered pass over the shard's unscored rows, across all
+    #     domains, instead of one LATERAL probe per domain_score > 0 domain.
+    #     The per-domain probe matches the partial unscored index, which has no
+    #     domain_id, so every probe rereads the shard's whole unscored backlog
+    #     (domains x backlog rows; 30 s statement timeouts once the backlog
+    #     reaches ~30k rows). The single pass stops after batch_size rows.
+    #     False = previous per-domain claim (kill switch).
+    unscored_single_pass_claim: bool = True
+
+    @property
+    def unscored_only(self) -> bool:
+        return not self.rescore_before and self.rescore_ttl_days <= 0
 
 
 def _ranks(x: np.ndarray) -> np.ndarray:
@@ -158,6 +172,53 @@ class GoldenDiscoveryRankerService:
             for i in range(self.cfg.total_shards)
         ]
 
+    def _use_unscored_single_pass(self) -> bool:
+        return self.cfg.unscored_single_pass_claim and self.cfg.unscored_only
+
+    def _claim_unscored_single_pass(self, cur, shard_id: int) -> list:
+        """unscored_only claim: oldest never-scored rows of the shard, any domain.
+
+        Candidate search reads the partial unscored index in first_seen order
+        and stops after batch_size rows, so its cost does not grow with the
+        backlog. As in the per-domain claim, the search takes no locks and a
+        second, bounded statement rechecks the gates and locks the batch.
+        """
+        table = self._table(shard_id)
+        gates = f"""
+            u.should_crawl = TRUE
+            AND u.url_score_updated_at IS NULL
+            AND u.first_seen < NOW() - make_interval(days => %s)
+            AND {MANUAL_PRIORITY_EXCLUDED}
+        """
+        cur.execute(
+            f"""
+            SELECT u.url
+            FROM {table} u
+            WHERE {gates}
+            ORDER BY u.first_seen ASC
+            LIMIT %s
+            """,
+            (self.cfg.min_age_days, self.cfg.batch_size),
+        )
+        candidates = [row[0] for row in cur.fetchall()]
+        if not candidates:
+            return []
+        cur.execute(
+            f"""
+            SELECT u.url, u.inlink_count_approx, u.inlink_count_external, u.anchor_text,
+                   u.discovery_source_type, u.discovered_from,
+                   u.url_score, u.url_score_updated_at IS NOT NULL
+            FROM {table} u
+            WHERE {gates}
+              AND u.url = ANY(%s::text[])
+            ORDER BY u.first_seen ASC
+            LIMIT %s
+            FOR UPDATE OF u SKIP LOCKED
+            """,
+            (self.cfg.min_age_days, candidates, self.cfg.batch_size),
+        )
+        return cur.fetchall()
+
     def _claim_steering_batch(self, cur, shard_id: int) -> list:
         """Find candidates without locks, then claim only this batch's rows.
 
@@ -167,6 +228,8 @@ class GoldenDiscoveryRankerService:
         search while retaining row locks. Scoring and the update remain in the
         claiming transaction.
         """
+        if self._use_unscored_single_pass():
+            return self._claim_unscored_single_pass(cur, shard_id)
         table = self._table(shard_id)
         gates = f"""
             u.should_crawl = TRUE
@@ -325,11 +388,16 @@ class GoldenDiscoveryRankerService:
                 "score_writes": len(rows),
                 "score_unchanged": len(touch),
                 "duration_s": round(time.monotonic() - started, 3),
-                "query_variant": "bounded_claim_once_v2",
+                "query_variant": self._query_variant(),
                 "model": model,
             },
         )
         return scored
+
+    def _query_variant(self) -> str:
+        if self.cfg.domain_priority_steering_enabled and self._use_unscored_single_pass():
+            return "unscored_single_pass_v1"
+        return "bounded_claim_once_v2"
 
     def _legacy_scores(self, fetched: list, urls: list[str]) -> list[float]:
         # v2 ranker consumes prefetch features (inlink/anchor) via

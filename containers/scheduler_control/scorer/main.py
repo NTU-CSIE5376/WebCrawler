@@ -140,6 +140,68 @@ def load_scorers(scorer_raw: dict[str, Any], worker_id: int):
     return scorer, mgl_scorer, mgl_live
 
 
+def build_config(scorer_raw: dict[str, Any], num_workers: int, worker_id: int) -> GoldenDiscoveryRankerConfig:
+    """Ranker config from the yaml section, each key overridable by its env var."""
+    return GoldenDiscoveryRankerConfig(
+        total_shards=_env_int(f"{ENV_PREFIX}_TOTAL_SHARDS", int(scorer_raw.get("total_shards", 256))),
+        num_workers=num_workers,
+        worker_id=worker_id,
+        batch_size=_env_int(f"{ENV_PREFIX}_BATCH_SIZE", int(scorer_raw.get("batch_size", 1000))),
+        scan_interval_sec=_env_int(
+            f"{ENV_PREFIX}_SCAN_INTERVAL_SEC",
+            int(scorer_raw.get("scan_interval_sec", 60)),
+        ),
+        max_batches_per_shard=_env_int(
+            f"{ENV_PREFIX}_MAX_BATCHES_PER_SHARD",
+            int(scorer_raw.get("max_batches_per_shard", 4)),
+        ),
+        domain_priority_steering_enabled=_env_bool(
+            f"{ENV_PREFIX}_DOMAIN_PRIORITY_STEERING_ENABLED",
+            bool(scorer_raw.get("domain_priority_steering_enabled", False)),
+        ),
+        rescore_ttl_days=_env_int(
+            f"{ENV_PREFIX}_RESCORE_TTL_DAYS",
+            int(scorer_raw.get("rescore_ttl_days", 5)),
+        ),
+        min_age_days=_env_int(
+            f"{ENV_PREFIX}_MIN_AGE_DAYS",
+            int(scorer_raw.get("min_age_days", 3)),
+        ),
+        statement_timeout_sec=_env_int(
+            f"{ENV_PREFIX}_STATEMENT_TIMEOUT_SEC",
+            int(scorer_raw.get("statement_timeout_sec", 30)),
+        ),
+        rescore_before=_env_str(f"{ENV_PREFIX}_RESCORE_BEFORE", str(scorer_raw.get("rescore_before") or "")) or None,
+        score_change_min_dlogit=_env_float(
+            f"{ENV_PREFIX}_SCORE_CHANGE_MIN_DLOGIT",
+            float(scorer_raw.get("score_change_min_dlogit", 0.0)),
+        ),
+        unscored_single_pass_claim=_env_bool(
+            f"{ENV_PREFIX}_UNSCORED_SINGLE_PASS_CLAIM",
+            bool(scorer_raw.get("unscored_single_pass_claim", True)),
+        ),
+    )
+
+
+def unscored_single_pass_claim_state(cfg: GoldenDiscoveryRankerConfig) -> tuple[bool, str]:
+    """Whether the single-pass unscored claim runs, and why (for the startup log)."""
+    if not cfg.unscored_single_pass_claim:
+        return False, "config"
+    if not cfg.domain_priority_steering_enabled:
+        return False, "steering_disabled"
+    if cfg.rescore_before:
+        return False, "mode_before"
+    if cfg.rescore_ttl_days > 0:
+        return False, "mode_ttl"
+    return True, "unscored_only"
+
+
+def log_unscored_single_pass_claim(cfg: GoldenDiscoveryRankerConfig) -> None:
+    on, reason = unscored_single_pass_claim_state(cfg)
+    event = f"{SERVICE_NAME}.unscored_single_pass_claim.{'enabled' if on else 'disabled'}"
+    logger.info(event, extra={"event": event, "worker_id": cfg.worker_id, "reason": reason})
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -184,41 +246,8 @@ def main() -> None:
 
     scorer, mgl_scorer, mgl_live = load_scorers(scorer_raw, worker_id)
 
-    cfg = GoldenDiscoveryRankerConfig(
-        total_shards=_env_int(f"{ENV_PREFIX}_TOTAL_SHARDS", int(scorer_raw.get("total_shards", 256))),
-        num_workers=num_workers,
-        worker_id=worker_id,
-        batch_size=_env_int(f"{ENV_PREFIX}_BATCH_SIZE", int(scorer_raw.get("batch_size", 1000))),
-        scan_interval_sec=_env_int(
-            f"{ENV_PREFIX}_SCAN_INTERVAL_SEC",
-            int(scorer_raw.get("scan_interval_sec", 60)),
-        ),
-        max_batches_per_shard=_env_int(
-            f"{ENV_PREFIX}_MAX_BATCHES_PER_SHARD",
-            int(scorer_raw.get("max_batches_per_shard", 4)),
-        ),
-        domain_priority_steering_enabled=_env_bool(
-            f"{ENV_PREFIX}_DOMAIN_PRIORITY_STEERING_ENABLED",
-            bool(scorer_raw.get("domain_priority_steering_enabled", False)),
-        ),
-        rescore_ttl_days=_env_int(
-            f"{ENV_PREFIX}_RESCORE_TTL_DAYS",
-            int(scorer_raw.get("rescore_ttl_days", 5)),
-        ),
-        min_age_days=_env_int(
-            f"{ENV_PREFIX}_MIN_AGE_DAYS",
-            int(scorer_raw.get("min_age_days", 3)),
-        ),
-        statement_timeout_sec=_env_int(
-            f"{ENV_PREFIX}_STATEMENT_TIMEOUT_SEC",
-            int(scorer_raw.get("statement_timeout_sec", 30)),
-        ),
-        rescore_before=_env_str(f"{ENV_PREFIX}_RESCORE_BEFORE", str(scorer_raw.get("rescore_before") or "")) or None,
-        score_change_min_dlogit=_env_float(
-            f"{ENV_PREFIX}_SCORE_CHANGE_MIN_DLOGIT",
-            float(scorer_raw.get("score_change_min_dlogit", 0.0)),
-        ),
-    )
+    cfg = build_config(scorer_raw, num_workers, worker_id)
+    log_unscored_single_pass_claim(cfg)
     logger.info(
         f"{SERVICE_NAME}.rescore_gate",
         extra={"event": f"{SERVICE_NAME}.rescore_gate", "worker_id": worker_id,
