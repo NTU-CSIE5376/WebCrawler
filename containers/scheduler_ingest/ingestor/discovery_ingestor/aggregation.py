@@ -8,6 +8,47 @@ PARENT_FIELDS = ['discovered_from', 'parent_page_score', 'discovery_source_type'
 PRIORITY_FIELDS = ['url_priority', 'source']
 
 
+class ShardBuffer:
+    """Merge chronological runs in pairs so each chunk is regrouped at most logarithmically."""
+
+    def __init__(self, prefix=None):
+        self.runs = [(0, prefix)] if prefix is not None else []
+        self.upper_bound = prefix.num_rows if prefix is not None else 0
+        self.size = prefix.get_total_buffer_size() if prefix is not None else 0
+
+    def append(self, incoming):
+        table = aggregate_discoveries(incoming)
+        self.upper_bound += table.num_rows
+        level = 0
+        while self.runs and self.runs[-1][0] == level:
+            _, previous = self.runs.pop()
+            self.size -= previous.get_total_buffer_size()
+            table = aggregate_discoveries(pa.concat_tables([previous, table]))
+            level += 1
+        self.runs.append((level, table))
+        self.size += table.get_total_buffer_size()
+
+    def urls(self):
+        return (chunk for _, table in self.runs for chunk in table['url'].chunks)
+
+    def distinct_count(self):
+        if len(self.runs) == 1:
+            return self.runs[0][1].num_rows
+        return pc.count_distinct(pa.chunked_array(list(self.urls()), type=pa.string())).as_py()
+
+    def reaches(self, limit):
+        if self.upper_bound < limit:
+            return False
+        self.upper_bound = self.distinct_count()
+        return self.upper_bound >= limit
+
+    def compact(self):
+        if len(self.runs) == 1:
+            return self.runs[0][1]
+        # The existing aggregation kernel resolves ties by row order.
+        return aggregate_discoveries(pa.concat_tables([table for _, table in self.runs]))
+
+
 def aggregate_discoveries(table):
     """Two hash-aggregation passes; no score sorts or provenance joins.
 
