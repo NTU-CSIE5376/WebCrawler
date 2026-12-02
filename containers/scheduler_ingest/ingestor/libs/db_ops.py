@@ -19,7 +19,7 @@ from libs.ipc.new_link_record import SOURCE_NATURAL, SOURCE_YOUTUBE_CHANNEL
 from libs.scoring.golden_discovery_runtime import GoldenDiscoveryRuntimeScorer
 from libs.scoring.score_update import should_write
 
-from . import write_time_rescore as wtr
+from .. import write_time_rescore as wtr
 
 LOGGER = logging.getLogger("ingestor")
 _DIALECT = PGDialect_psycopg2(dbapi=psycopg2)
