@@ -111,7 +111,7 @@ class Checkpoint:
 
 def run(kind, service_factory, database_factory):
     import argparse
-    from .config import _load_trap_filter
+    from .config import _load_trap_filter, discovery_batch_concurrency
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
@@ -145,12 +145,14 @@ def run(kind, service_factory, database_factory):
         reader = FolderReader(fmt(require(settings, "result_dir_template")), checkpoint.progress,
                               int(settings.get("interval_minutes", 10)))
         is_discovery = kind == "discovery_ingestor"
+        concurrency = discovery_batch_concurrency(settings) if is_discovery else 1
         db = database_factory(str(require(raw["postgres"], "dsn")), raw)
         writer = ShardWriter(db, args.worker_id, shards_per_worker, lock_dir, is_discovery)
         kwargs = dict(db=writer, stats=StatsDeltaWriter(require(settings, "stats_dir")),
                       checkpoint=checkpoint, max_buffer_bytes=int(settings.get("max_buffer_mib", 2048 if is_discovery else 64)) * 1024**2)
         if is_discovery:
             service = service_factory(**kwargs, trap_filter=_load_trap_filter(raw, args.worker_id),
+                       max_in_flight_batches=concurrency,
                        distinct_url_limit=int(settings.get("distinct_urls_per_shard", 64000)),
                        idle_seconds=float(settings.get("idle_flush_seconds", 600)),
                        max_age_seconds=float(settings.get("max_buffer_age_seconds", 600)))
@@ -172,7 +174,7 @@ def run(kind, service_factory, database_factory):
             service.close()
         finally:
             try:
-                if is_discovery and service.trap_filter is not None:
-                    service.trap_filter.close()
+                if is_discovery:
+                    service.shutdown()
             finally:
                 db.close()

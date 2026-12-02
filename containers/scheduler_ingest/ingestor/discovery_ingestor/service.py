@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter, defaultdict, deque
+from dataclasses import dataclass
 from pathlib import Path
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -17,17 +20,37 @@ _FILTER_CACHE_SCHEMA = pa.schema([
     ("url",pa.string()), ("normalized_url",pa.string()), ("last_seen",pa.int64()),
 ])
 
+@dataclass(frozen=True)
+class ReadyBatch:
+    table: pa.Table
+    reason: str
+    epoch: int
+    size: int
+
 
 class DiscoveryIngestor:
     def __init__(self, db, stats, checkpoint, trap_filter=None, distinct_url_limit=64000,
                  max_buffer_bytes=2 * 1024**3, idle_seconds=600, max_age_seconds=600,
-                 clock=time.monotonic):
+                 clock=time.monotonic, *, max_in_flight_batches=1):
         if min(distinct_url_limit, max_buffer_bytes, idle_seconds, max_age_seconds) <= 0:
             raise ValueError("discovery buffer limits and timers must be positive")
+        if type(max_in_flight_batches) is not int or not 1 <= max_in_flight_batches <= 4:
+            raise ValueError("max_in_flight_batches must be an integer from 1 to 4")
         self.db, self.stats, self.checkpoint = db, stats, checkpoint
         self.trap_filter, self.clock = trap_filter, clock
         self.limit, self.max_bytes = distinct_url_limit, max_buffer_bytes
         self.idle_seconds, self.max_age_seconds = idle_seconds, max_age_seconds
+        self.max_in_flight_batches = max_in_flight_batches
+        self.executor = (
+            ThreadPoolExecutor(max_workers=max_in_flight_batches, thread_name_prefix="discovery-db")
+            if max_in_flight_batches > 1 else None
+        )
+        self.in_flight = {}  # Shard -> (future, ready batch).
+        self.ready = defaultdict(deque)
+        self.epoch = 0
+        self.pending_by_epoch = Counter()
+        self.checkpoint_fences = deque()
+        self.sealed_bytes = 0
         self.buffers = {}  # One compact Arrow table per shard, never URL dictionaries.
         self.buffered_bytes = 0
         self.materialize_seconds = 0.0
@@ -42,7 +65,14 @@ class DiscoveryIngestor:
         return self.last_scanned is not None and (date, bucket) <= self.last_scanned
 
     def _checkpoint_if_empty(self):
-        if not self.buffers:
+        while self.checkpoint_fences:
+            epoch, mark = self.checkpoint_fences[0]
+            if any(pending <= epoch for pending in self.pending_by_epoch):
+                break
+            if mark is not None:
+                self.checkpoint.advance(*mark)
+            self.checkpoint_fences.popleft()
+        if not self.buffers and not self.ready and not self.in_flight:
             self.oldest_pending_at = None
             if self.last_scanned:
                 self.checkpoint.advance(*self.last_scanned)
@@ -97,6 +127,8 @@ class DiscoveryIngestor:
         self.filter_cache = pa.concat_tables([old,fresh]).sort_by([('last_seen','descending')]).slice(0,FILTER_CACHE_CAPACITY)
 
     def add_batch(self, batch):
+        self._reap_completed_writes()
+        self._dispatch_ready()
         table = pa.Table.from_batches([batch]) if isinstance(batch, pa.RecordBatch) else batch
         if not table.num_rows:
             return
@@ -124,20 +156,21 @@ class DiscoveryIngestor:
                 self.oldest_pending_at = self.clock()
             while sid in self.buffers and self.buffers[sid].num_rows >= self.limit:
                 self.flush_shard(sid, 'count', self.limit)
-            while self.buffered_bytes >= self.max_bytes and self.buffers:
-                largest = max(self.buffers, key=lambda key:self.buffers[key].get_total_buffer_size())
-                self.flush_shard(largest, 'bytes')
+            while self.buffered_bytes >= self.max_bytes:
+                if self.in_flight:
+                    self._wait_for_write()
+                else:
+                    largest = max(self.buffers, key=lambda key:self.buffers[key].get_total_buffer_size())
+                    self.flush_shard(largest, 'bytes')
+            self._dispatch_ready()
 
     def _measure_buffers(self):
-        self.buffered_bytes = sum(table.get_total_buffer_size() for table in self.buffers.values())
+        self.buffered_bytes = self.sealed_bytes + sum(table.get_total_buffer_size() for table in self.buffers.values())
 
-    def flush_shard(self, sid, reason, rows=None):
-        table = self.buffers[sid]
-        batch = table.slice(0, rows) if rows is not None else table
-        materialize_started = time.perf_counter()
+    def _write_batch(self, sid, batch, reason):
+        started = time.perf_counter()
         records = batch.drop(['__inputs']).to_pylist()
-        materialize_s = time.perf_counter()-materialize_started
-        self.materialize_seconds += materialize_s
+        materialize_s = time.perf_counter()-started
         started = self.clock()
         try:
             results = self.db.process_batch(records)
@@ -145,33 +178,109 @@ class DiscoveryIngestor:
             LOGGER.exception('discovery_ingest.batch_error', extra={'event':'discovery_ingest.batch_error',
                              'shard_id':sid, 'records':len(records), 'reason':reason})
             raise
-        self.stats.write(source='ingestor', counters={'new_links':sum(r is True for r in results)}, domains={})
-        LOGGER.info('discovery_ingest.batch_done', extra={'event':'discovery_ingest.batch_done',
-                    'shard_id':sid, 'records':len(records), 'input_records':pc.sum(batch['__inputs']).as_py(),
-                    'row_materialize_s':round(materialize_s, 6),
-                    'duration_s':round(self.clock()-started, 3), 'reason':reason})
+        return sum(r is True for r in results), {
+            'shard_id': sid,
+            'records': len(records),
+            'input_records': pc.sum(batch['__inputs']).as_py(),
+            'row_materialize_s': materialize_s,
+            'duration_s': round(self.clock()-started, 3),
+            'reason': reason,
+        }
+
+    def _record_write(self, result):
+        new_links, fields = result
+        self.materialize_seconds += fields['row_materialize_s']
+        fields['row_materialize_s'] = round(fields['row_materialize_s'], 6)
+        self.stats.write(source='ingestor', counters={'new_links':new_links}, domains={})
+        LOGGER.info('discovery_ingest.batch_done', extra={'event':'discovery_ingest.batch_done', **fields})
+
+    def _finish_write(self, sid):
+        future, batch = self.in_flight[sid]
+        # Keep a failed batch pending so it cannot advance the checkpoint.
+        self._record_write(future.result())
+        del self.in_flight[sid]
+        self.sealed_bytes -= batch.size
+        self.pending_by_epoch[batch.epoch] -= 1
+        if self.pending_by_epoch[batch.epoch] == 0:
+            del self.pending_by_epoch[batch.epoch]
+
+    def _reap_completed_writes(self):
+        completed = [sid for sid, (future, _) in self.in_flight.items() if future.done()]
+        for sid in completed:
+            self._finish_write(sid)
+        if completed:
+            self._measure_buffers()
+            self._checkpoint_if_empty()
+
+    def _wait_for_write(self):
+        wait([future for future, _ in self.in_flight.values()], return_when=FIRST_COMPLETED)
+        self._reap_completed_writes()
+        self._dispatch_ready()
+
+    def _dispatch_ready(self):
+        if self.executor is None:
+            return
+        eligible = sorted(
+            (sid for sid in self.ready if sid not in self.in_flight),
+            key=lambda sid: self.ready[sid][0].epoch,
+        )
+        free_slots = self.max_in_flight_batches - len(self.in_flight)
+        for sid in eligible[:free_slots]:
+            queue = self.ready[sid]
+            batch = queue[0]
+            future = self.executor.submit(self._write_batch, sid, batch.table, batch.reason)
+            self.in_flight[sid] = (future, queue.popleft())
+            if not queue:
+                del self.ready[sid]
+
+    def flush_shard(self, sid, reason, rows=None):
+        self._reap_completed_writes()
+        table = self.buffers[sid]
+        batch = table.slice(0, rows) if rows is not None else table
+        if self.executor is None:
+            self._record_write(self._write_batch(sid, batch, reason))
+        else:
+            size = batch.get_total_buffer_size()
+            self.ready[sid].append(ReadyBatch(batch, reason, self.epoch, size))
+            self.pending_by_epoch[self.epoch] += 1
+            self.sealed_bytes += size
         if batch.num_rows == table.num_rows:
             del self.buffers[sid]
         else:
             self.buffers[sid] = table.slice(batch.num_rows)
         self._measure_buffers()
+        self._dispatch_ready()
+        self._checkpoint_if_empty()
+
+    def _seal_buffers(self, reason):
+        for sid in sorted(self.buffers):
+            self.flush_shard(sid, reason)
+        if self.executor is not None:
+            # Only writes from the sealed epochs can hold this checkpoint back.
+            self.checkpoint_fences.append((self.epoch, self.last_scanned))
+            self.epoch += 1
+        self.oldest_pending_at = None
         self._checkpoint_if_empty()
 
     def flush_all(self, reason):
-        for sid in sorted(self.buffers):
-            self.flush_shard(sid, reason)
+        self._seal_buffers(reason)
+        self._dispatch_ready()
+        while self.in_flight:
+            self._wait_for_write()
         self._checkpoint_if_empty()
 
     def flush_if_due(self):
+        self._reap_completed_writes()
+        self._dispatch_ready()
         if self.oldest_pending_at is None:
             return
         now = self.clock()
         if now - self.last_input_at >= self.idle_seconds:
-            self.flush_all("idle")
+            self._seal_buffers("idle")
         elif now - self.oldest_pending_at >= self.max_age_seconds:
             # An idle-only timer never fires under continuous traffic. Bound
             # checkpoint delay and replay volume even for low-cardinality URLs.
-            self.flush_all("age")
+            self._seal_buffers("age")
 
     def process_folder(self, folder: Path, date, bucket):
         started = self.clock()
@@ -192,5 +301,13 @@ class DiscoveryIngestor:
         try:
             self.flush_all('shutdown')
         finally:
-            if self.trap_filter is not None:
-                self.trap_filter.close()
+            self.shutdown()
+
+    def shutdown(self):
+        if self.executor is not None:
+            # Join already submitted writes before the caller closes the pool.
+            # On failure, do not submit buffered rows or publish checkpoints.
+            self.executor.shutdown(wait=True, cancel_futures=True)
+            self.executor = None
+        if self.trap_filter is not None:
+            self.trap_filter.close()
