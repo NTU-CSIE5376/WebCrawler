@@ -228,10 +228,14 @@ def main():
 
     prog = Progress(require(ingestor, "progress_template").format(id=ingestor_id))
     interval_minutes = int(ingestor.get("interval_minutes", 30))
+    scan_sleep_minutes = int(ingestor.get("scan_sleep_minutes", interval_minutes))
+    if scan_sleep_minutes <= 0:
+        raise ValueError("ingestor.scan_sleep_minutes must be positive")
     reader = FolderReader(
         require(ingestor, "result_dir_template").format(id=ingestor_id),
         prog,
-        interval_minutes
+        interval_minutes,
+        close_grace_minutes=ingestor.get("folder_close_grace_minutes"),
     )
 
     engine = create_engine(
@@ -292,7 +296,7 @@ def main():
             prog.advance(date, time_)
             progressed = True
         if not progressed:
-            time.sleep(interval_minutes * 60)
+            time.sleep(scan_sleep_minutes * 60)
 
 
 if __name__ == "__main__":
