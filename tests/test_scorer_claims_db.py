@@ -343,6 +343,128 @@ class RankerClaimDatabaseTest(unittest.TestCase):
         finally:
             engine.dispose()
 
+    # --- unscored_only single-pass claim ------------------------------------------
+
+    def unscored_fixture(self):
+        """Rows 0-5 of each domain unscored, first_seen interleaved across domains.
+
+        Domain 2 has domain_score 0, domain 3 is registered on another shard and
+        domain 5 has no domain_state row: the per-domain claim skips all three,
+        the single pass must not. Ineligible rows: url(1,0) should_crawl FALSE,
+        url(1,1) manual priority, url(1,2) younger than min_age_days, rows 6-11
+        already scored.
+        """
+        self.reset()
+        with self.admin.cursor() as cur:
+            cur.execute("""UPDATE url_state_current_000 SET url_score_updated_at=NULL,
+                first_seen = NOW() - INTERVAL '20 days'
+                    + (split_part(url,'/',5)::int) * INTERVAL '1 hour'
+                    + (split_part(url,'/',4)::int) * INTERVAL '1 minute'
+                WHERE split_part(url,'/',5)::int < 6""")
+            execute_values(cur, "INSERT INTO url_state_current_000 VALUES %s",
+                [(self.url(5,i), 5, True, None, None, None, 1, 0, f"anchor-5-{i}") for i in range(3)])
+            cur.execute("""UPDATE url_state_current_000 SET first_seen = NOW() - INTERVAL '25 days'
+                + (split_part(url,'/',5)::int) * INTERVAL '1 minute' WHERE domain_id=5""")
+            cur.execute("UPDATE domain_state SET domain_score=0 WHERE domain_id=2")
+            cur.execute("UPDATE domain_state SET shard_id=1 WHERE domain_id=3")
+            cur.execute("UPDATE url_state_current_000 SET should_crawl=FALSE WHERE url=%s",(self.url(1,0),))
+            cur.execute("UPDATE url_state_current_000 SET url_score=3.0 WHERE url=%s",(self.url(1,1),))
+            cur.execute("UPDATE url_state_current_000 SET first_seen=NOW() WHERE url=%s",(self.url(1,2),))
+        eligible = [self.url(5,i) for i in range(3)] + [
+            self.url(d,i) for i in range(6) for d in range(1,5) if (d,i) not in {(1,0),(1,1),(1,2)}]
+        return eligible  # already in first_seen order
+
+    def unscored_claim(self, conn, batch, **kw):
+        return self.claim(conn, batch, rescore_ttl_days=0, min_age_days=3, **kw)
+
+    def test_single_pass_covers_per_domain_scope_plus_other_domains(self):
+        eligible = self.unscored_fixture()
+        conn = self.connection()
+        old = {r[0] for r in self.unscored_claim(conn, 1000, unscored_single_pass_claim=False)}
+        conn.rollback()
+        new = [r[0] for r in self.unscored_claim(conn, 1000)]
+        conn.rollback()
+        self.assertEqual(len(new), len(set(new)))
+        self.assertEqual(set(new), set(eligible))
+        self.assertTrue(old < set(new))
+        added = {u for u in set(new) - old}
+        self.assertEqual({int(u.split("/")[3]) for u in added}, {2, 3, 5})
+        # Same columns as the per-domain claim (MGL features + old score state).
+        row = self.unscored_claim(conn, 1)[0]
+        self.assertEqual(row[:4], (self.url(5,0), 1, 0, "anchor-5-0"))
+        self.assertEqual(row[6:], (None, False))
+
+    def test_single_pass_takes_the_oldest_first_seen_regardless_of_domain_score(self):
+        eligible = self.unscored_fixture()
+        rows = self.unscored_claim(self.connection(), 5)
+        self.assertEqual([r[0] for r in rows], eligible[:5])
+
+    def test_single_pass_workers_get_disjoint_batches_without_refilling(self):
+        eligible = self.unscored_fixture()
+        a, b = self.connection(), self.connection()
+        first = [r[0] for r in self.unscored_claim(a, 2)]
+        second = [r[0] for r in self.unscored_claim(b, 3)]
+        self.assertEqual(first, eligible[:2])
+        # b's search sees the same 3 oldest rows; 2 are locked by a, no refill.
+        self.assertEqual(second, eligible[2:3])
+        if self.yugabyte:
+            self.assertEqual(self.explicit_lock_count(a), 2)
+            self.assertEqual(self.explicit_lock_count(b), 1)
+
+    def test_single_pass_fully_locked_page_returns_empty_and_is_revisited(self):
+        eligible = self.unscored_fixture()
+        blocker, worker = self.connection(), self.connection()
+        with blocker.cursor() as cur:
+            cur.execute("SELECT url FROM url_state_current_000 WHERE url=ANY(%s) FOR UPDATE", (eligible[:3],))
+        self.assertEqual(self.unscored_claim(worker, 3), [])
+        if self.yugabyte:
+            self.assertEqual(self.explicit_lock_count(worker), 0)
+        worker.rollback(); blocker.rollback()
+        self.assertEqual([r[0] for r in self.unscored_claim(worker, 3)], eligible[:3])
+
+    def test_single_pass_rechecks_changes_between_search_and_claim(self):
+        owner = self
+        for update in ("url_score=3.0", "should_crawl=FALSE", "url_score_updated_at=NOW()", "first_seen=NOW()"):
+            with self.subTest(update=update):
+                eligible = self.unscored_fixture()
+                conn = self.connection()
+                with conn.cursor() as cursor:
+                    class RaceCursor:
+                        changed = False
+                        def execute(self, query, params):
+                            if "FOR UPDATE OF u" in query and not self.changed:
+                                with owner.admin.cursor() as cur:
+                                    cur.execute("UPDATE url_state_current_000 SET "+update+" WHERE url=%s", (eligible[0],))
+                                self.changed = True
+                            cursor.execute(query, params)
+                        def fetchall(self): return cursor.fetchall()
+                    rows = self.ranker(3, rescore_ttl_days=0, min_age_days=3)._claim_steering_batch(RaceCursor(), 0)
+                self.assertEqual([r[0] for r in rows], eligible[1:3])
+                conn.rollback()
+
+    def test_single_pass_scoring_transaction_writes_only_claimed_rows(self):
+        eligible = self.unscored_fixture()
+        class Scorer:
+            def score_many_rows(self, rows): return [.4]*len(rows)
+        engine = create_engine(self.dsn.replace("postgresql://","postgresql+psycopg2://",1),
+            connect_args={"options":f"-c search_path={self.schema} -c statement_timeout=30000"})
+        try:
+            svc = self.ranker(4, rescore_ttl_days=0, min_age_days=3)
+            svc.Session = sessionmaker(bind=engine); svc.scorer = Scorer()
+            with self.assertLogs("golden_discovery_ranker_v1", "INFO") as logs:
+                self.assertEqual(svc._score_batch(0), 4)
+            self.assertEqual(logs.records[-1].query_variant, "unscored_single_pass_v1")
+            with self.admin.cursor() as cur:
+                cur.execute("SELECT url FROM url_state_current_000 WHERE url_score=.4 AND url_score_updated_at IS NOT NULL")
+                self.assertEqual({r[0] for r in cur.fetchall()}, set(eligible[:4]))
+            # Scored rows drop out; the next batch continues with the next oldest.
+            self.assertEqual(svc._score_batch(0), 4)
+            with self.admin.cursor() as cur:
+                cur.execute("SELECT count(*) FROM url_state_current_000 WHERE url_score=.4")
+                self.assertEqual(cur.fetchone()[0], 8)
+        finally:
+            engine.dispose()
+
     @unittest.skipUnless(os.environ.get("RANKER_CLAIM_TEST_LARGE"),"set RANKER_CLAIM_TEST_LARGE for 1000-row lock comparison")
     def test_thousand_row_lock_comparison(self):
         self.reset(domains=8,per_domain=2000)

@@ -62,7 +62,7 @@ def test_rechecks_all_eligibility_rules_when_claiming():
 
 def test_write_once_rule_applies_to_claim_as_well_as_discovery():
     cur = Cursor([[("a",)], []])
-    ranker(rescore_ttl_days=0)._claim_steering_batch(cur, 0)
+    ranker(rescore_ttl_days=0, unscored_single_pass_claim=False)._claim_steering_batch(cur, 0)
     query, params = cur.executed[1]
     assert "u.url_score_updated_at IS NULL" in query
     assert "OR u.url_score_updated_at <" not in query
@@ -106,3 +106,98 @@ def test_statement_timeout_cannot_be_disabled():
     for value in (0, -1):
         with pytest.raises(ValueError, match="statement_timeout_sec"):
             ranker(statement_timeout_sec=value)
+
+
+# --- unscored_only single-pass claim -------------------------------------------------
+
+def _queries(svc, shard=4, candidates=(("a",), ("b",))):
+    cur = Cursor([list(candidates), []])
+    svc._claim_steering_batch(cur, shard)
+    return cur.executed
+
+
+def test_unscored_only_uses_single_pass_over_the_shard():
+    discovery, claim = _queries(ranker(rescore_ttl_days=0, min_age_days=0))
+    q, params = discovery
+    assert "LATERAL" not in q and "domain_state" not in q
+    assert "FROM url_state_current_004 u" in q
+    assert "ORDER BY u.first_seen ASC" in q
+    assert "FOR UPDATE" not in q
+    assert params == (0, 3)
+    q, params = claim
+    assert "domain_state" not in q
+    assert "u.url = ANY(%s::text[])" in q
+    assert "FOR UPDATE OF u SKIP LOCKED" in q
+    assert params == (0, ["a", "b"], 3)
+    # Every eligibility gate is applied by both statements.
+    for q, _ in (discovery, claim):
+        for rule in ("u.should_crawl = TRUE", "u.url_score_updated_at IS NULL",
+                     "u.first_seen < NOW() - make_interval(days => %s)", "url_score <= 1.0"):
+            assert rule in q
+
+
+def test_single_pass_keeps_the_min_age_gate():
+    discovery, claim = _queries(ranker(rescore_ttl_days=0, min_age_days=3))
+    assert discovery[1] == (3, 3)
+    assert claim[1] == (3, ["a", "b"], 3)
+
+
+def test_single_pass_without_candidates_issues_no_claim():
+    cur = Cursor([[]])
+    assert ranker(rescore_ttl_days=0)._claim_steering_batch(cur, 0) == []
+    assert len(cur.executed) == 1
+
+
+def test_ttl_and_before_modes_keep_the_per_domain_claim_unchanged():
+    for kw in ({"rescore_ttl_days": 5}, {"rescore_ttl_days": 0, "rescore_before": "2026-12-01T06:54:00+00:00"}):
+        on = _queries(ranker(**kw, unscored_single_pass_claim=True))
+        off = _queries(ranker(**kw, unscored_single_pass_claim=False))
+        assert on == off
+        assert "CROSS JOIN LATERAL" in on[0][0]
+
+
+def test_kill_switch_restores_the_per_domain_claim_in_unscored_only_mode():
+    discovery, claim = _queries(ranker(rescore_ttl_days=0, unscored_single_pass_claim=False))
+    assert "CROSS JOIN LATERAL" in discovery[0]
+    assert "d.domain_score > 0" in claim[0]
+
+
+def test_query_variant_reports_the_claim_in_use():
+    assert ranker(rescore_ttl_days=0)._query_variant() == "unscored_single_pass_v1"
+    assert ranker(rescore_ttl_days=5)._query_variant() == "bounded_claim_once_v2"
+    assert ranker(rescore_ttl_days=0, rescore_before="2026-12-01")._query_variant() == "bounded_claim_once_v2"
+    assert ranker(rescore_ttl_days=0, unscored_single_pass_claim=False)._query_variant() == "bounded_claim_once_v2"
+
+
+def test_score_batch_logs_the_single_pass_variant(caplog, monkeypatch):
+    import logging
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    row = ("a", 1, 0, "anchor", 0, None, None, False)
+    cur = Cursor([[("a",)], [row]])
+
+    @contextmanager
+    def cursor():
+        yield cur
+
+    raw = SimpleNamespace(cursor=cursor)
+    sess = SimpleNamespace(connection=lambda: SimpleNamespace(connection=raw))
+
+    @contextmanager
+    def begin():
+        yield sess
+
+    class Scorer:
+        def score_many_rows(self, rows): return [0.5] * len(rows)
+
+    writes = []
+    monkeypatch.setattr(service, "execute_values", lambda c, q, rows, **kw: writes.append(rows))
+    svc = ranker(rescore_ttl_days=0)
+    svc.Session = SimpleNamespace(begin=begin)
+    svc.scorer = Scorer()
+    with caplog.at_level(logging.INFO):
+        assert svc._score_batch(0) == 1
+    assert writes == [[("a", 0.5)]]
+    rec = [r for r in caplog.records if getattr(r, "event", "") == "golden_discovery_ranker_v1.score_batch"][0]
+    assert rec.query_variant == "unscored_single_pass_v1"
