@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 CONTROL = ROOT / "containers/scheduler_control/config/control.yaml"
 SITEMAP = ROOT / "containers/sitemap_patroller/config/sitemap.yaml"
 
@@ -97,3 +97,33 @@ def test_patrol_loads_approved_cadence_without_database_access(monkeypatch):
     assert (cfg.batch_limit, cfg.global_delay_sec, loop_interval) == (1000, 0.5, 60)
     assert cfg.per_domain_cooldown_sec == 60
     assert cfg.due_interval_hours == 24
+
+
+def test_offerer_sizes_connection_pool_for_parallel_demand_queries(monkeypatch):
+    from containers.scheduler_control.offerer import main
+
+    raw = yaml.safe_load(CONTROL.read_text())
+    raw["offerer"].update(job_api_url="http://api:8080", job_demand_query_workers=4)
+    observed = {}
+
+    def create_engine(*args, pool_size, **kwargs):
+        observed["pool_size"] = pool_size
+        return None
+
+    class OffererService:
+        def __init__(self, cfg, deriv, strategy):
+            observed["workers"] = strategy.demand_query_workers
+
+        def run_forever(self):
+            pass
+
+    monkeypatch.setenv("OFFERER_STRATEGY", "golden_discovery_ranker_v1")
+    monkeypatch.setattr(main, "load_yaml", lambda path: raw)
+    monkeypatch.setattr(main, "configure_logging", lambda **kwargs: None)
+    monkeypatch.setattr(main, "create_engine", create_engine)
+    monkeypatch.setattr(main, "OffererService", OffererService)
+    monkeypatch.setattr("sys.argv", ["offerer", "--config", str(CONTROL), "--offerer-id", "0"])
+
+    main.main()
+
+    assert observed == {"pool_size": 4, "workers": 4}
