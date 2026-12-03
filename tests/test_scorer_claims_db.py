@@ -47,6 +47,9 @@ class RankerClaimDatabaseTest(unittest.TestCase):
             # index use is checked separately with a non-executing EXPLAIN.
             cur.execute("SELECT to_regprocedure('yb_lock_status(oid,uuid)') IS NOT NULL")
             cls.yugabyte = cur.fetchone()[0]
+            # YugabyteDB preloads pg_hint_plan; stock PostgreSQL (CI's postgres:16) does not.
+            cur.execute("SELECT current_setting('pg_hint_plan.enable_hint', true)")
+            cls.pg_hint_plan = cur.fetchone()[0] == "on"
 
     @classmethod
     def _remove_schema(cls):
@@ -368,6 +371,8 @@ class RankerClaimDatabaseTest(unittest.TestCase):
                 self.assertEqual({r[0].split("/")[-2] for r in hint}, {"1"})
 
     def test_hint_uses_the_rescore_index_despite_bad_stats(self):
+        if not self.pg_hint_plan:
+            self.skipTest("pg_hint_plan is not loaded; without it the hint comment has no effect on the plan")
         # Prod's index definitions; the partial unscored index is empty at ANALYZE time and then filled, so its
         # stats say ~0 rows (as on prod, 12/03), which made the planner prefer it in every LATERAL loop.
         with self.admin.cursor() as cur:
