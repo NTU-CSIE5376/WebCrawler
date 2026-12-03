@@ -343,6 +343,26 @@ class RankerClaimDatabaseTest(unittest.TestCase):
         finally:
             engine.dispose()
 
+    def test_unscored_single_scan_matches_lateral(self):
+        with self.admin.cursor() as cur:
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NULL WHERE url=ANY(%s)",
+                        ([self.url(d, i) for d in (1, 2, 4) for i in range(0, 12, 3)],))
+            cur.execute("UPDATE url_state_current_000 SET url_score=3.0 WHERE url=%s", (self.url(2, 3),))
+            cur.execute("UPDATE url_state_current_000 SET first_seen=NOW() WHERE url=%s", (self.url(4, 0),))
+        for batch in (100, 3):
+            conn = self.connection()
+            lateral = self.claim(conn, batch, rescore_ttl_days=0)
+            conn.rollback()  # release the claim's row locks before the second query
+            single = self.claim(conn, batch, rescore_ttl_days=0, unscored_single_scan=True)
+            conn.rollback()
+            if batch == 100:
+                self.assertEqual(sorted(single), sorted(lateral))
+                self.assertEqual(len(single), 10)  # 12 NULL rows - 1 manual priority - 1 too young
+            else:
+                # The highest-tier domain fills the batch in both queries.
+                self.assertEqual({r[0].split("/")[-2] for r in single}, {"1"})
+                self.assertEqual({r[0].split("/")[-2] for r in lateral}, {"1"})
+
     @unittest.skipUnless(os.environ.get("RANKER_CLAIM_TEST_LARGE"),"set RANKER_CLAIM_TEST_LARGE for 1000-row lock comparison")
     def test_thousand_row_lock_comparison(self):
         self.reset(domains=8,per_domain=2000)

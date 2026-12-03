@@ -64,6 +64,13 @@ class GoldenDiscoveryRankerConfig:
     #     within this many log-odds of it (only url_score_updated_at advances, so
     #     the offerer's url_score index entry is not rewritten). 0 = always write.
     score_change_min_dlogit: float = 0.0
+    #   unscored_single_scan: unscored_only mode (no rescore_before, rescore_ttl_days=0)
+    #     reads the shard's unscored rows once and joins domain_state, instead of
+    #     one LATERAL index scan per domain. With a small min_age_days the planner
+    #     picks the first_seen-keyed unscored partial index for each LATERAL loop,
+    #     so every domain re-reads all unscored rows of the shard (118 domains x
+    #     ~50k rows = 117 s on shard 217, 12/03). False = the LATERAL query.
+    unscored_single_scan: bool = False
     # Per SQL statement, local to the scoring transaction.
     statement_timeout_sec: int = 30
 
@@ -185,6 +192,35 @@ class GoldenDiscoveryRankerService:
         else:
             gates += " AND u.url_score_updated_at IS NULL"
 
+        if self.single_scan_active:
+            # Same order as the LATERAL query: its per-domain LIMIT equals the outer LIMIT, so
+            # dropping it changes nothing; the shard's unscored rows are read once.
+            cur.execute(
+                f"""
+                SELECT u.url
+                FROM {table} u
+                JOIN domain_state d ON d.domain_id = u.domain_id
+                WHERE {gates}
+                  AND d.shard_id = %s AND d.domain_score > 0
+                ORDER BY d.domain_score DESC,
+                         u.url_score_updated_at ASC NULLS FIRST
+                LIMIT %s
+                """,
+                tuple(gate_params + [shard_id, self.cfg.batch_size]),
+            )
+        else:
+            self._discover_lateral(cur, table, gates, gate_params, shard_id)
+        candidates = [row[0] for row in cur.fetchall()]
+        if not candidates:
+            return []
+        return self._claim(cur, table, gates, gate_params, shard_id, candidates)
+
+    @property
+    def single_scan_active(self) -> bool:
+        return (self.cfg.unscored_single_scan and not self.cfg.rescore_before
+                and self.cfg.rescore_ttl_days <= 0)
+
+    def _discover_lateral(self, cur, table: str, gates: str, gate_params: list, shard_id: int) -> None:
         cur.execute(
             f"""
             SELECT u.url
@@ -203,10 +239,9 @@ class GoldenDiscoveryRankerService:
             """,
             tuple(gate_params + [self.cfg.batch_size, shard_id, self.cfg.batch_size]),
         )
-        candidates = [row[0] for row in cur.fetchall()]
-        if not candidates:
-            return []
 
+    def _claim(self, cur, table: str, gates: str, gate_params: list, shard_id: int,
+               candidates: list[str]) -> list:
         # Recheck all gates on the live base rows, and return their current
         # feature values. Concurrent workers skip each other's claims;
         # rows changed between discovery and locking are not blindly scored.
@@ -325,7 +360,8 @@ class GoldenDiscoveryRankerService:
                 "score_writes": len(rows),
                 "score_unchanged": len(touch),
                 "duration_s": round(time.monotonic() - started, 3),
-                "query_variant": "bounded_claim_once_v2",
+                "query_variant": ("unscored_single_scan_v1" if self.single_scan_active
+                                  else "bounded_claim_once_v2"),
                 "model": model,
             },
         )

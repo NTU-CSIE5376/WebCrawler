@@ -106,3 +106,33 @@ def test_statement_timeout_cannot_be_disabled():
     for value in (0, -1):
         with pytest.raises(ValueError, match="statement_timeout_sec"):
             ranker(statement_timeout_sec=value)
+
+
+# --- unscored_only single scan (unscored_single_scan) ---
+
+def test_single_scan_off_keeps_the_lateral_query():
+    cur = Cursor([[]])
+    ranker(rescore_ttl_days=0)._claim_steering_batch(cur, 7)
+    query, params = cur.executed[0]
+    assert "CROSS JOIN LATERAL" in query
+    assert params == (3, 3, 7, 3)
+
+
+def test_single_scan_reads_the_unscored_rows_once():
+    a = ("a", 1, 0, "anchor-a")
+    cur = Cursor([[("a",)], [a]])
+    assert ranker(rescore_ttl_days=0, unscored_single_scan=True)._claim_steering_batch(cur, 7) == [a]
+    discovery, claim = cur.executed
+    assert "LATERAL" not in discovery[0] and "FOR UPDATE" not in discovery[0]
+    assert "JOIN domain_state d ON d.domain_id = u.domain_id" in discovery[0]
+    assert "u.url_score_updated_at IS NULL" in discovery[0]
+    assert "ORDER BY d.domain_score DESC" in discovery[0]
+    assert discovery[1] == (3, 7, 3)
+    assert "FOR UPDATE OF u SKIP LOCKED" in claim[0] and claim[1] == (3, ["a"], 7, 3)
+
+
+def test_single_scan_only_applies_to_unscored_only_mode():
+    for kwargs in ({"rescore_ttl_days": 5}, {"rescore_before": "2026-12-01T06:54:00+00:00"}):
+        cur = Cursor([[]])
+        ranker(unscored_single_scan=True, **kwargs)._claim_steering_batch(cur, 7)
+        assert "CROSS JOIN LATERAL" in cur.executed[0][0]
