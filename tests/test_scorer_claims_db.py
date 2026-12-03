@@ -353,15 +353,43 @@ class RankerClaimDatabaseTest(unittest.TestCase):
             conn = self.connection()
             lateral = self.claim(conn, batch, rescore_ttl_days=0)
             conn.rollback()  # release the claim's row locks before the second query
-            single = self.claim(conn, batch, rescore_ttl_days=0, unscored_single_scan=True)
+            single = self.claim(conn, batch, rescore_ttl_days=0, unscored_query="single_scan")
+            conn.rollback()
+            hint = self.claim(conn, batch, rescore_ttl_days=0, unscored_query="hint")
             conn.rollback()
             if batch == 100:
                 self.assertEqual(sorted(single), sorted(lateral))
+                self.assertEqual(sorted(hint), sorted(lateral))
                 self.assertEqual(len(single), 10)  # 12 NULL rows - 1 manual priority - 1 too young
             else:
                 # The highest-tier domain fills the batch in both queries.
                 self.assertEqual({r[0].split("/")[-2] for r in single}, {"1"})
                 self.assertEqual({r[0].split("/")[-2] for r in lateral}, {"1"})
+                self.assertEqual({r[0].split("/")[-2] for r in hint}, {"1"})
+
+    def test_hint_uses_the_rescore_index_despite_bad_stats(self):
+        # Prod's index definitions; the partial unscored index is empty at ANALYZE time and then filled, so its
+        # stats say ~0 rows (as on prod, 12/03), which made the planner prefer it in every LATERAL loop.
+        with self.admin.cursor() as cur:
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_url_state_current_000_golden_discovery_v1_unscored
+                ON url_state_current_000 (first_seen ASC) WHERE should_crawl = true AND url_score_updated_at IS NULL""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_url_state_current_000_golden_discovery_v2_rescore
+                ON url_state_current_000 (domain_id ASC, url_score_updated_at ASC NULLS FIRST) WHERE should_crawl = true""")
+            cur.execute("ANALYZE url_state_current_000")
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NULL")
+        captured = []
+        class Capture:
+            def execute(self, q, p):
+                captured.append((q, p))
+            def fetchall(self):
+                return []
+        self.ranker(1000, rescore_ttl_days=0, min_age_days=0, unscored_query="hint")._claim_steering_batch(Capture(), 0)
+        q, p = captured[0]
+        with self.connection().cursor() as cur:
+            cur.execute(q.replace("SELECT x.url", "EXPLAIN (COSTS OFF) SELECT x.url", 1), p)
+            plan = "\n".join(r[0] for r in cur.fetchall())
+        self.assertIn("idx_url_state_current_000_golden_discovery_v2_rescore", plan)
+        self.assertNotIn("golden_discovery_v1_unscored", plan)
 
     @unittest.skipUnless(os.environ.get("RANKER_CLAIM_TEST_LARGE"),"set RANKER_CLAIM_TEST_LARGE for 1000-row lock comparison")
     def test_thousand_row_lock_comparison(self):

@@ -209,9 +209,11 @@ def main() -> None:
             f"{ENV_PREFIX}_MIN_AGE_DAYS",
             int(scorer_raw.get("min_age_days", 3)),
         ),
-        unscored_single_scan=_env_bool(
-            f"{ENV_PREFIX}_UNSCORED_SINGLE_SCAN",
-            bool(scorer_raw.get("unscored_single_scan", False)),
+        unscored_query=_env_str(f"{ENV_PREFIX}_UNSCORED_QUERY",
+                                str(scorer_raw.get("unscored_query") or "lateral")) or "lateral",
+        unscored_fallback_minutes=_env_int(
+            f"{ENV_PREFIX}_UNSCORED_FALLBACK_MINUTES",
+            int(scorer_raw.get("unscored_fallback_minutes", 60)),
         ),
         statement_timeout_sec=_env_int(
             f"{ENV_PREFIX}_STATEMENT_TIMEOUT_SEC",
@@ -229,9 +231,10 @@ def main() -> None:
                "mode": ("before" if cfg.rescore_before else "ttl" if cfg.rescore_ttl_days > 0 else "unscored_only"),
                "rescore_before": cfg.rescore_before, "rescore_ttl_days": cfg.rescore_ttl_days,
                "min_age_days": cfg.min_age_days, "score_change_min_dlogit": cfg.score_change_min_dlogit,
-               "unscored_single_scan": cfg.unscored_single_scan,
-               "unscored_single_scan_active": (cfg.unscored_single_scan and not cfg.rescore_before
-                                               and cfg.rescore_ttl_days <= 0)},
+               "unscored_query": cfg.unscored_query,
+               "unscored_query_active": (cfg.unscored_query if not cfg.rescore_before and cfg.rescore_ttl_days <= 0
+                                         else "lateral"),
+               "unscored_fallback_minutes": cfg.unscored_fallback_minutes},
     )
 
     svc = GoldenDiscoveryRankerService(cfg=cfg, Session=Session, scorer=scorer,
