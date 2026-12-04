@@ -46,6 +46,7 @@ def build_config(gc: dict) -> FrontierGCConfig:
             "GC_FROZEN_EVICT_HASH_SLICED", bool(gc.get("frozen_evict_hash_sliced", True))),
         frozen_evict_max_rows_per_shard=_env_int(
             "GC_FROZEN_EVICT_MAX_ROWS_PER_SHARD", int(gc.get("frozen_evict_max_rows_per_shard", 0))),
+        **freeze_config_from(gc),
     )
 
 
@@ -57,6 +58,46 @@ def log_frozen_evict_config(cfg: FrontierGCConfig) -> None:
                "max_rows_per_shard": cfg.frozen_evict_max_rows_per_shard,
                "batch_size": cfg.batch_size,
                "frozen_pending_days": cfg.frozen_pending_days},
+    )
+
+
+def _env(name: str):
+    value = os.environ.get(name)
+    return None if value is None or value.strip() == "" else value.strip()
+
+
+def freeze_config_from(gc: dict) -> dict:
+    """Freeze-rule keys of the gc section (all optional), each overridable by env."""
+    def flag(env: str, key: str, default: bool) -> bool:
+        v = _env(env)
+        if v is None:
+            return bool(gc.get(key, default))
+        return v.lower() not in ("0", "false", "no", "off")
+
+    def num(env: str, key: str, default, cast):
+        v = _env(env)
+        return cast(v) if v is not None else cast(gc.get(key, default))
+
+    return {
+        "freeze_by_success_rate": flag("GC_FREEZE_BY_SUCCESS_RATE", "freeze_by_success_rate", True),
+        "freeze_window_days": num("GC_FREEZE_WINDOW_DAYS", "freeze_window_days", 7, int),
+        "freeze_success_floor": num("GC_FREEZE_SUCCESS_FLOOR", "freeze_success_floor", 0.5, float),
+        "unfreeze_success_floor": num("GC_UNFREEZE_SUCCESS_FLOOR", "unfreeze_success_floor", 0.75, float),
+        "freeze_min_attempts": num("GC_FREEZE_MIN_ATTEMPTS", "freeze_min_attempts", 200, int),
+        "freeze_dry_run": flag("GC_FREEZE_DRY_RUN", "freeze_dry_run", False),
+    }
+
+
+def log_freeze_rule(cfg: FrontierGCConfig) -> None:
+    rule = "success_rate" if cfg.freeze_by_success_rate else "yield"
+    logger.info(
+        f"gc.freeze_rule.{rule}",
+        extra={"event": f"gc.freeze_rule.{rule}", "dry_run": cfg.freeze_dry_run,
+               "window_days": cfg.freeze_window_days,
+               "freeze_success_floor": cfg.freeze_success_floor,
+               "unfreeze_success_floor": cfg.unfreeze_success_floor,
+               "min_attempts": cfg.freeze_min_attempts,
+               "frontier_cap": cfg.frontier_cap, "yield_floor": cfg.yield_floor},
     )
 
 
@@ -94,6 +135,7 @@ def main() -> None:
 
     cfg = build_config(gc)
     log_frozen_evict_config(cfg)
+    log_freeze_rule(cfg)
 
     svc = FrontierGCService(cfg=cfg, Session=Session)
     if args.once:

@@ -51,6 +51,25 @@ class FrontierGCConfig:
     # pass (whole batches, so up to batch_size - 1 more); later passes evict
     # the rest. Bounds the delete/tombstone load. 0 = no limit.
     frozen_evict_max_rows_per_shard: int = 0
+    # Freeze rule. True: freeze on the recent fetch success rate,
+    # ok / (ok + fail) from domain_stats_daily over the last
+    # freeze_window_days days (today included):
+    #   pending <= frontier_cap                    -> unfreeze (pending_under_cap)
+    #   ok + fail < freeze_min_attempts            -> keep     (insufficient_attempts)
+    #   success < freeze_success_floor             -> freeze   (low_success)
+    #   success >= unfreeze_success_floor          -> unfreeze (healthy)
+    #   otherwise                                  -> keep     (hysteresis)
+    # False: the previous rule (kill switch), pending > frontier_cap and
+    # rows-with-last_fetch_ok / all-rows < yield_floor. That ratio is the share
+    # of the domain's known URLs ever fetched, not a success rate, so a domain
+    # whose fetches all succeed is frozen once its frontier is large enough.
+    freeze_by_success_rate: bool = True
+    freeze_window_days: int = 7
+    freeze_success_floor: float = 0.5
+    unfreeze_success_floor: float = 0.75
+    freeze_min_attempts: int = 200
+    # Log the freeze/unfreeze decisions without writing domain_state.
+    freeze_dry_run: bool = False
 
 
 class FrontierGCService:
@@ -62,6 +81,10 @@ class FrontierGCService:
     """
 
     def __init__(self, cfg: FrontierGCConfig, Session: sessionmaker):
+        if not (0.0 <= cfg.freeze_success_floor <= cfg.unfreeze_success_floor <= 1.0):
+            raise ValueError("need 0 <= freeze_success_floor <= unfreeze_success_floor <= 1")
+        if cfg.freeze_window_days < 1 or cfg.freeze_min_attempts < 0:
+            raise ValueError("freeze_window_days must be >= 1 and freeze_min_attempts >= 0")
         self.cfg = cfg
         self.Session = Session
         self._last_run_for_day: date | None = None
@@ -72,10 +95,11 @@ class FrontierGCService:
 
     # --- freeze refresh -------------------------------------------------
 
-    def _candidate_domains(self, shard_id: int) -> set[int]:
+    def _candidate_domains(self, shard_id: int) -> tuple[set[int], set[int]]:
         """Domains worth an exact re-check: those that look oversized in a cheap
         sample (estimated pending over half the cap, leaving noise headroom),
-        plus every currently frozen domain so drained ones can be unfrozen."""
+        plus every currently frozen domain so drained ones can be unfrozen.
+        Returns (candidates, currently frozen)."""
         tcur = self._tcur(shard_id)
         # YSQL does not support TABLESAMPLE, so this is an exact count instead
         # of a sample-based estimate (sample_percent is unused here as a
@@ -102,12 +126,93 @@ class FrontierGCService:
                     {"s": shard_id},
                 ).fetchall()
             }
-        return sampled | frozen
+        return sampled | frozen, frozen
+
+    def _recent_fetch_stats(self, domain_ids: list[int]) -> dict[int, tuple[int, int]]:
+        """(ok, fail) per domain over the last freeze_window_days days, today included.
+        One read of the domain_stats_daily primary key (domain_id, event_date)."""
+        if not domain_ids:
+            return {}
+        with self.Session() as sess:
+            rows = sess.execute(
+                text(
+                    "SELECT domain_id, COALESCE(sum(num_fetch_ok), 0), COALESCE(sum(num_fetch_fail), 0) "
+                    "FROM domain_stats_daily "
+                    "WHERE domain_id = ANY(:ids) AND event_date > current_date - :days "
+                    "GROUP BY domain_id"
+                ),
+                {"ids": list(domain_ids), "days": self.cfg.freeze_window_days},
+            ).fetchall()
+        return {int(r[0]): (int(r[1]), int(r[2])) for r in rows}
+
+    def freeze_decision(self, pending: int, ok: int, fail: int, frozen: bool) -> tuple[bool, str]:
+        """Target discovery_frozen and the reason, for the success-rate rule."""
+        if pending <= self.cfg.frontier_cap:
+            return False, "pending_under_cap"
+        attempts = ok + fail
+        if attempts < self.cfg.freeze_min_attempts or attempts == 0:
+            return frozen, "insufficient_attempts"
+        success = ok / attempts
+        if success < self.cfg.freeze_success_floor:
+            return True, "low_success"
+        if success >= self.cfg.unfreeze_success_floor:
+            return False, "healthy"
+        return frozen, "hysteresis"
 
     def _refresh_freeze(self, shard_id: int) -> dict[str, int]:
+        if self.cfg.freeze_by_success_rate:
+            return self._refresh_freeze_success_rate(shard_id)
+        return self._refresh_freeze_yield(shard_id)
+
+    def _refresh_freeze_success_rate(self, shard_id: int) -> dict[str, int]:
         tcur = self._tcur(shard_id)
         froze = unfroze = 0
-        for domain_id in self._candidate_domains(shard_id):
+        candidates, frozen_now = self._candidate_domains(shard_id)
+        stats = self._recent_fetch_stats(sorted(candidates))
+        for domain_id in sorted(candidates):
+            with self.Session() as sess:
+                pending = int(sess.execute(
+                    text(f"SELECT count(*) FROM {tcur} WHERE domain_id = :d AND should_crawl = TRUE"),
+                    {"d": domain_id},
+                ).scalar() or 0)
+                ok, fail = stats.get(domain_id, (0, 0))
+                was_frozen = domain_id in frozen_now
+                target, reason = self.freeze_decision(pending, ok, fail, was_frozen)
+                changed = 0
+                if target != was_frozen and not self.cfg.freeze_dry_run:
+                    changed = sess.execute(
+                        text(
+                            "UPDATE domain_state SET discovery_frozen = :f "
+                            "WHERE domain_id = :d AND discovery_frozen IS DISTINCT FROM :f"
+                        ),
+                        {"f": target, "d": domain_id},
+                    ).rowcount
+                    sess.commit()
+            if target == was_frozen:
+                continue
+            attempts = ok + fail
+            event = "gc.freeze" if target else "gc.unfreeze"
+            logger.info(
+                event,
+                extra={"event": event, "shard_id": shard_id, "domain_id": domain_id,
+                       "pending": pending, "fetch_ok": ok, "fetch_fail": fail,
+                       "success": round(ok / attempts, 5) if attempts else None,
+                       "window_days": self.cfg.freeze_window_days, "reason": reason,
+                       "dry_run": self.cfg.freeze_dry_run, "applied": bool(changed)},
+            )
+            if changed:
+                if target:
+                    froze += 1
+                else:
+                    unfroze += 1
+        return {"froze": froze, "unfroze": unfroze}
+
+    def _refresh_freeze_yield(self, shard_id: int) -> dict[str, int]:
+        """Previous rule, kept behind freeze_by_success_rate=False."""
+        tcur = self._tcur(shard_id)
+        froze = unfroze = 0
+        candidates, _ = self._candidate_domains(shard_id)
+        for domain_id in candidates:
             with self.Session() as sess:
                 # Single index scan on (domain_id) returns all three counts.
                 row = sess.execute(
