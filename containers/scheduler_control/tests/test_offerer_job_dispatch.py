@@ -13,6 +13,7 @@ def service(tmp_path, outstanding):
     cfg = OffererConfig(offerer_id=0, scan_interval_sec=5, max_domain_files=20,
                         low_watermark_domains=10, per_domain_url_cap=100,
                         stats_dir=str(tmp_path / "stats"), job_api_url="http://api:8080",
+                        job_planning_horizon_sec=15,
                         max_outstanding_job_urls=10)
     selector = Mock()
     selector.peek_global_candidates.return_value = [CandidateDomain(1944, 0, 1)]
@@ -44,7 +45,7 @@ def test_api_refill_can_allocate_multiple_requests_to_one_domain(tmp_path, outst
     svc, selector = service(tmp_path, outstanding)
     svc.cfg = replace(svc.cfg, max_outstanding_job_urls=100000, job_allocation_method="greedy")
     svc.job_client.performance.return_value = {
-        1944: dict(service_latency_sec=1, observed_parallelism=1000, samples=60),
+        1944: dict(service_latency_sec=1, observed_parallelism=10000, samples=60),
     }
     selector.demand_candidates.return_value = [CandidateDomain(1944, 0, 1, available_urls=50000)]
 
@@ -122,3 +123,24 @@ def test_retry_resumes_at_first_unacknowledged_chunk(tmp_path):
     assert submissions[2].kwargs["reconcile"] is True
     assert not outbox.exists()
     selector.claim_domain_urls.assert_not_called()
+
+
+def test_api_refill_dispatches_only_first_action_and_replans(tmp_path, caplog):
+    svc, selector = service(tmp_path, 0)
+    svc.cfg = replace(svc.cfg, job_allocation_method="greedy")
+    svc.job_client.inventory_by_domain.side_effect = [({1944: 7}, 7), ({1944: 9}, 9)]
+    svc.job_client.performance.return_value = {
+        1944: dict(service_latency_sec=1, observed_parallelism=1, samples=60),
+    }
+
+    with caplog.at_level("INFO", logger="offerer"):
+        assert svc._refill_once_if_needed()["picked_urls"] == 3
+        assert svc._refill_once_if_needed()["picked_urls"] == 1
+
+    plans = [record.planned_urls_by_step for record in caplog.records
+             if getattr(record, "event", None) == "offer.job_plan"]
+    assert plans[0][0] == 3
+    assert sum(plans[0][1:]) > 0
+    assert plans[1][0] == 1
+    assert [call.kwargs["per_domain_cap"] for call in selector.claim_domain_urls.call_args_list] == [3, 1]
+    assert svc.job_client.submit.call_count == 2
