@@ -13,7 +13,8 @@ def stats(latency,parallel=1,samples=60):
 
 def solve(rows,pending=None,performance=None,**options):
     return allocate_jobs(rows,pending or {},performance or {},url_budget=options.pop('url_budget',200),
-        max_active_domains=options.pop('max_active_domains',200),**options)
+        max_active_domains=options.pop('max_active_domains',200),
+        horizon_sec=options.pop('horizon_sec', 60), **options)
 
 
 @pytest.mark.parametrize('method',['mip','greedy'])
@@ -66,3 +67,60 @@ def test_mip_is_at_least_as_good_as_marginal_greedy():
     greedy,g=solve(rows,max_active_domains=1,method="greedy")
     mip,m=solve(rows,max_active_domains=1)
     assert m['method']=='mip' and m['objective']>=g['objective']
+
+
+def test_receding_horizon_preserves_room_for_later_refills():
+    rows = [candidate(1, 10), candidate(2, 6)]
+    performance = {1: stats(2), 2: stats(10)}
+    options = dict(url_budget=100, max_outstanding_urls=100)
+    one_step, _ = solve(rows, {1: 40}, performance, **options)
+    plan, info = solve(rows, {1: 40}, performance, horizon_sec=180, **options)
+
+    assert info["method"] == "mip"
+    assert one_step == {1: 60}
+    assert 0 < sum(plan.values()) < sum(one_step.values())
+    assert info["planned_urls_by_step"][0] == sum(plan.values())
+    assert sum(info["planned_urls_by_step"][1:]) > 0
+
+
+@pytest.mark.parametrize("method", ["mip", "greedy"])
+def test_forecast_preserves_frontier_and_outstanding_limits(method):
+    plan, info = solve(
+        [candidate(1, 10, available=12)], {1: 4, 99: 6}, {1: stats(12)},
+        url_budget=20, max_outstanding_urls=15, horizon_sec=180, method=method,
+    )
+
+    assert 0 < plan[1] <= 5  # Only live inventory determines the first refill's room.
+    assert sum(info["planned_urls_by_step"]) <= 12
+    assert info["planned_urls_by_step"][1] <= 5 + (5 - plan[1])
+
+
+def test_high_value_can_explore_above_forecast_capacity():
+    plan, info = solve([candidate(1, 10)], performance={1: stats(10)}, horizon_sec=180)
+
+    assert info["method"] == "mip"
+    assert plan[1] > 6  # 60 seconds / 10 seconds per completion.
+
+
+def test_solver_incumbent_cannot_spend_the_same_frontier_twice(monkeypatch):
+    from containers.scheduler_control.offerer import latency_allocation
+
+    monkeypatch.setattr(latency_allocation._Problem, "solve",
+                        lambda *_: ([[5], [5], [5]], 0, None))
+    plan, info = solve([candidate(1, 10, available=5)], horizon_sec=180)
+
+    assert plan == {1: 5}
+    assert info["method"] == "greedy"
+    assert info["fallback_reason"] == "infeasible_incumbent"
+
+
+def test_solver_time_limit_can_keep_a_feasible_incumbent(monkeypatch):
+    from containers.scheduler_control.offerer import latency_allocation
+
+    monkeypatch.setattr(latency_allocation._Problem, "solve",
+                        lambda *_: ([[5], [0], [0]], 1, None))
+    plan, info = solve([candidate(1, 10, available=5)], horizon_sec=180)
+
+    assert plan == {1: 5}
+    assert info["method"] == "mip"
+    assert info["solver_status"] == 1

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ from libs.ipc.queue_scan import list_queued_domain_ids
 from libs.ipc.manual_bulk_crawl import write_json
 from libs.stats.delta_writer import StatsDeltaWriter, now_iso
 from .job_client import CrawlJobClient
-from .latency_allocation import allocate_jobs
+from .latency_allocation import allocate_jobs, planning_steps
 from .selection.base import SelectionStrategy
 
 
@@ -59,22 +60,23 @@ class OffererConfig:
     job_api_max_urls: int = 10000
     max_outstanding_job_urls: int = 100000
     job_allocation_method: str = "mip"
-    job_planning_horizon_sec: float = 60
+    job_planning_horizon_sec: float = 180
     job_probe_urls: int = 8
     job_overload_penalty: float = .2
-    job_mip_time_limit_sec: float = 1
+    job_mip_time_limit_sec: float = 15
 
     def __post_init__(self):
         if self.job_url_budget <= 0:
             raise ValueError("job_url_budget must be positive")
         if self.job_api_max_urls <= 0:
             raise ValueError("job_api_max_urls must be positive")
-        import math
         if self.job_allocation_method not in ("mip", "greedy"):
             raise ValueError("Job allocation must be mip or greedy")
         if any(not math.isfinite(v) or v <= 0 for v in
                (self.job_planning_horizon_sec,self.job_probe_urls,self.job_overload_penalty,self.job_mip_time_limit_sec)):
             raise ValueError("Job planning parameters must be finite and positive")
+        if self.job_api_url:
+            planning_steps(self.job_planning_horizon_sec, self.scan_interval_sec)
         if self.max_outstanding_job_urls <= 0:
             raise ValueError("max_outstanding_job_urls must be positive")
 
@@ -181,10 +183,14 @@ class OffererService:
         if candidates and hasattr(self.selector,"demand_candidates"):
             candidates = self.selector.demand_candidates(
                 {c.domain_id: budget for c in candidates if c.allocation_value > 0}, start, end)
-        plan,details = allocate_jobs(candidates,pending,performance,url_budget=budget,
-            max_active_domains=self.cfg.max_domain_files,horizon_sec=self.cfg.job_planning_horizon_sec,
-            probe_urls=self.cfg.job_probe_urls,overload_penalty=self.cfg.job_overload_penalty,
-            method=self.cfg.job_allocation_method,solve_seconds=self.cfg.job_mip_time_limit_sec)
+        plan, details = allocate_jobs(
+            candidates, pending, performance, url_budget=self.cfg.job_url_budget,
+            max_active_domains=self.cfg.max_domain_files,
+            max_outstanding_urls=self.cfg.max_outstanding_job_urls,
+            refill_interval_sec=self.cfg.scan_interval_sec, horizon_sec=self.cfg.job_planning_horizon_sec,
+            probe_urls=self.cfg.job_probe_urls, overload_penalty=self.cfg.job_overload_penalty,
+            method=self.cfg.job_allocation_method, solve_seconds=self.cfg.job_mip_time_limit_sec,
+        )
         logger.info("offer.job_plan",extra={"event":"offer.job_plan","plan":plan,"pending":pending,
                     "url_budget":budget,**details})
         picked=0
@@ -554,8 +560,8 @@ class OffererService:
 
     def run_forever(self) -> None:
         while True:
+            started = time.monotonic()
             try:
-                started = time.monotonic()
                 res = self._refill_once_if_needed()
                 logger.info(
                     "offer.refill",
@@ -586,4 +592,7 @@ class OffererService:
                         "error_count": 1,
                     },
                 )
-            time.sleep(self.cfg.scan_interval_sec)
+            interval = self.cfg.scan_interval_sec
+            if self.job_client is not None:
+                interval = max(0, interval - (time.monotonic() - started))
+            time.sleep(interval)
