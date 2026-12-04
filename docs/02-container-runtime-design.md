@@ -63,7 +63,7 @@ The crawl frontier (`should_crawl=TRUE` rows) is never evicted by the pipeline, 
 
 1. Wake up by polling interval and check daily UTC schedule (same pattern as `accounting_rolloff`).
 2. Refresh the frontier budget: sample to find oversized domains, exact-verify by `domain_id`, set `domain_state.discovery_frozen` when `pending > frontier_cap` AND fetch yield `< yield_floor`, and unfreeze domains that no longer qualify.
-3. Evict never-scheduled frontier rows in `batch_size` trickle deletes (`FOR UPDATE SKIP LOCKED`): frozen-domain rows older than `frozen_pending_days`, plus general unscored rows older than `stale_pending_days`. Does not touch `url_state_history`.
+3. Evict never-scheduled frontier rows in `batch_size` trickle deletes (`FOR UPDATE SKIP LOCKED`): frozen-domain rows older than `frozen_pending_days`, plus general unscored rows older than `stale_pending_days`. Frozen-domain rows are deleted by `yb_hash_code(url)` slices of the primary key (1024 slices of 64, no `ORDER BY`), optionally capped per shard per pass by `frozen_evict_max_rows_per_shard`; `frozen_evict_hash_sliced: false` restores the old single `first_seen`-ordered query. Does not touch `url_state_history`.
 
 Parallel query is disabled on its connection (the DB host is disk-constrained; parallel workers' shared-memory segments can fail to allocate).
 
