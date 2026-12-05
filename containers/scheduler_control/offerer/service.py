@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+import math
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -8,7 +10,10 @@ from pathlib import Path
 
 from libs.ipc.jsonio import atomic_write_json
 from libs.ipc.queue_scan import list_queued_domain_ids
+from libs.ipc.manual_bulk_crawl import write_json
 from libs.stats.delta_writer import StatsDeltaWriter, now_iso
+from .job_client import CrawlJobClient
+from .latency_allocation import allocate_jobs, planning_steps
 from .selection.base import SelectionStrategy
 
 
@@ -50,6 +55,32 @@ class OffererConfig:
     # peek_limit = min(slots_to_fill * peek_multiplier, peek_hard_cap).
     peek_multiplier: int = 3
     peek_hard_cap: int = 1000
+    job_url_budget: int = 50000
+    job_api_url: str = ""
+    job_api_max_urls: int = 10000
+    max_outstanding_job_urls: int = 100000
+    job_allocation_method: str = "mip"
+    job_planning_horizon_sec: float = 180
+    job_probe_urls: int = 8
+    job_target_qps: float = 50
+    job_mip_time_limit_sec: float = 15
+
+    def __post_init__(self):
+        if self.job_url_budget <= 0:
+            raise ValueError("job_url_budget must be positive")
+        if self.job_api_max_urls <= 0:
+            raise ValueError("job_api_max_urls must be positive")
+        if self.job_allocation_method not in ("mip", "greedy"):
+            raise ValueError("Job allocation must be mip or greedy")
+        if any(not math.isfinite(v) or v <= 0 for v in
+               (self.job_planning_horizon_sec, self.job_probe_urls, self.job_mip_time_limit_sec)):
+            raise ValueError("Job planning parameters must be finite and positive")
+        if not math.isfinite(self.job_target_qps) or self.job_target_qps < 0:
+            raise ValueError("job_target_qps must be finite and nonnegative")
+        if self.job_api_url:
+            planning_steps(self.job_planning_horizon_sec, self.scan_interval_sec)
+        if self.max_outstanding_job_urls <= 0:
+            raise ValueError("max_outstanding_job_urls must be positive")
 
 
 class OffererService:
@@ -64,6 +95,10 @@ class OffererService:
         self.selector = selector
         self.stats = StatsDeltaWriter(stats_dir=cfg.stats_dir)
         self._next_shard_offset = 0
+        self._job_inventory: tuple[float, dict[int, int]] | None = None
+        self._offered_since_snapshot: dict[int, int] = {}
+        self._observed_completion_qps: dict[int, float] = {}
+        self.job_client = CrawlJobClient(cfg.job_api_url, cfg.offerer_id) if cfg.job_api_url else None
 
     def _rotated_shard_ids(self, offerer_id: int) -> tuple[list[int], int, int, int]:
         shard_start, shard_end = self.deriv.shard_range(offerer_id)
@@ -76,12 +111,23 @@ class OffererService:
         self._next_shard_offset = (offset + 1) % len(shard_ids)
         return ordered, shard_start, shard_end, offset
 
-    def _write_domain_file(self, queue_dir: str, domain_id: int, urls: list[str]) -> str:
+    def _publish_domain(self, queue_dir: str, domain_id: int, urls: list[str]) -> str:
         """
-        Writes one per-domain queue file:
-          {"generated_at": "...", "domain_id": N, "urls": [...]}
-        Filename: domain_{domain_id:06d}.json
+        Publish selected URLs through HTTP jobs or the legacy domain-file feed.
+        The HTTP outbox contains URLs and domain IDs, never business scores.
         """
+        if self.job_client is not None:
+            # Preserve committed claims across an API outage or lost HTTP reply.
+            outbox = Path(queue_dir) / "dispatch_outbox" / f"{domain_id}.json"
+            outbox.parent.mkdir(parents=True, exist_ok=True)
+            message = {
+                "domain_id": domain_id,
+                "urls": urls,
+                "reference": self.job_client.new_reference(domain_id),
+                "chunk_size": self.cfg.job_api_max_urls,
+            }
+            write_json(outbox, message)
+            return self._dispatch_outbox(outbox, message, reconcile=False)
         Path(queue_dir).mkdir(parents=True, exist_ok=True)
         name = f"domain_{domain_id:06d}.json"
         final_path = str(Path(queue_dir) / name)
@@ -94,10 +140,104 @@ class OffererService:
         atomic_write_json(final_path, payload)
         return final_path
 
+    def _dispatch_outbox(self, path: Path, message: dict, *, reconcile: bool) -> str:
+        domain_id = message["domain_id"]
+        if "reference" not in message:
+            message["reference"] = self.job_client.new_reference(domain_id)
+            write_json(path, message)
+
+        reference = message["reference"]
+        urls = message["urls"]
+        # Older outbox entries were already bounded to a single API request.
+        chunk_size = message.get("chunk_size", len(urls))
+        sent = message.get("sent", 0)
+        if not 0 <= sent < len(urls):
+            raise ValueError(f"Invalid dispatch outbox progress in {path}")
+        options = {"reconcile": True} if reconcile else {}
+        for offset in range(sent, len(urls), chunk_size):
+            chunk_reference = f"{reference}/{offset}" if offset else reference
+            end = min(offset + chunk_size, len(urls))
+            job_id = self.job_client.submit(domain_id, urls[offset:end], reference=chunk_reference, **options)
+            if end < len(urls):
+                message["sent"] = end
+                write_json(path, message)
+        path.unlink()
+        return job_id
+
     def _refill_once_if_needed(self) -> dict:
+        if self.job_client is not None:
+            outbox = Path(self.deriv.queue_dir(self.cfg.offerer_id)) / "dispatch_outbox"
+            entries = sorted(outbox.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+            if entries:
+                # A replayed outbox can span multiple snapshots or already-accepted chunks.
+                self._job_inventory = None
+                self._offered_since_snapshot.clear()
+                self._observed_completion_qps.clear()
+            for pending in entries:
+                self._dispatch_outbox(pending, json.loads(pending.read_text()), reconcile=True)
+            return self._refill_jobs()
         if hasattr(self.selector, "peek_global_candidates"):
             return self._refill_global()
+        if self.job_client is not None:
+            raise ValueError("Job dispatch requires a global peek/claim selection strategy")
         return self._refill_per_shard()
+
+    def _observe_job_completions(self, pending: dict[int, int], now: float) -> None:
+        previous = self._job_inventory
+        rates = {}
+        if previous is not None:
+            started, previous_pending = previous
+            elapsed = now - started
+            if 1 <= elapsed <= 3 * self.cfg.scan_interval_sec:
+                for domain_id, unfinished in pending.items():
+                    before = previous_pending.get(domain_id, 0)
+                    completed = before + self._offered_since_snapshot.get(domain_id, 0) - unfinished
+                    if before > 0 and unfinished > 0 and completed >= 0:
+                        current = completed / elapsed
+                        rates[domain_id] = 0.5 * (current + self._observed_completion_qps.get(domain_id, current))
+        self._job_inventory = now, pending.copy()
+        self._offered_since_snapshot.clear()
+        self._observed_completion_qps = rates
+
+    def _refill_jobs(self):
+        pending, outstanding = self.job_client.inventory_by_domain()
+        previous_offers = sum(self._offered_since_snapshot.values())
+        self._observe_job_completions(pending, time.monotonic())
+        budget = max(0, min(self.cfg.job_url_budget, self.cfg.max_outstanding_job_urls - outstanding))
+        if not budget:
+            return {"action":"noop","queue_dir":self.cfg.job_api_url,"current_domains":len(pending)}
+        performance = self.job_client.performance()
+        for domain_id, rate in self._observed_completion_qps.items():
+            performance[domain_id] = {**performance.get(domain_id, {}), "observed_completion_qps": rate}
+        start,end = self.deriv.shard_range(self.cfg.offerer_id)
+        limit = min(self.cfg.peek_hard_cap, 200)
+        candidates = self.selector.peek_global_candidates(limit=limit,exclude_domain_ids=set(),shard_start=start,shard_end=end)
+        if candidates and hasattr(self.selector,"demand_candidates"):
+            candidates = self.selector.demand_candidates(
+                {c.domain_id: budget for c in candidates if c.allocation_value > 0}, start, end)
+        plan, details = allocate_jobs(
+            candidates, pending, performance, url_budget=self.cfg.job_url_budget,
+            max_active_domains=self.cfg.max_domain_files,
+            max_outstanding_urls=self.cfg.max_outstanding_job_urls,
+            refill_interval_sec=self.cfg.scan_interval_sec, horizon_sec=self.cfg.job_planning_horizon_sec,
+            probe_urls=self.cfg.job_probe_urls, previous_offers=previous_offers,
+            method=self.cfg.job_allocation_method, solve_seconds=self.cfg.job_mip_time_limit_sec,
+            target_qps=self.cfg.job_target_qps,
+        )
+        logger.info("offer.job_plan",extra={"event":"offer.job_plan","plan":plan,"pending":pending,
+                    "url_budget":budget,**details})
+        picked=0
+        for c in sorted(candidates,key=lambda c:(-c.allocation_value,c.domain_id)):
+            amount=plan.get(c.domain_id,0)
+            if not amount:continue
+            urls=self.selector.claim_domain_urls(shard_id=c.shard_id,domain_id=c.domain_id,per_domain_cap=amount)
+            if urls:
+                self._publish_domain(self.deriv.queue_dir(self.cfg.offerer_id),c.domain_id,urls)
+                self._offered_since_snapshot[c.domain_id] = len(urls)
+                picked+=len(urls)
+                self.stats.write(source="offerer",counters={"num_scheduled":len(urls)},domains={c.domain_id:{"num_scheduled":len(urls)}})
+        return {"action":"refill","queue_dir":self.cfg.job_api_url,"current_domains":len(pending),
+                "new_domains":sum(key not in pending for key in plan),"picked_urls":picked}
 
     def _refill_per_shard(self) -> dict:
         offerer_id = self.cfg.offerer_id
@@ -203,7 +343,7 @@ class OffererService:
 
         written = 0
         for domain_id, urls in new_domains.items():
-            self._write_domain_file(queue_dir, domain_id, urls)
+            self._publish_domain(queue_dir, domain_id, urls)
             written += 1
 
         self.stats.write(
@@ -366,7 +506,7 @@ class OffererService:
             new_domains[cand.domain_id] = urls
             # Each claim is committed by the selector. Publish it immediately
             # so the crawler can consume it while later domains are claimed.
-            self._write_domain_file(queue_dir, cand.domain_id, urls)
+            self._publish_domain(queue_dir, cand.domain_id, urls)
             if cand.shard_id not in shard_url_counter:
                 visited_shards.append(cand.shard_id)
             domain_counter[cand.domain_id] += len(urls)
@@ -454,8 +594,8 @@ class OffererService:
 
     def run_forever(self) -> None:
         while True:
+            started = time.monotonic()
             try:
-                started = time.monotonic()
                 res = self._refill_once_if_needed()
                 logger.info(
                     "offer.refill",
@@ -486,4 +626,7 @@ class OffererService:
                         "error_count": 1,
                     },
                 )
-            time.sleep(self.cfg.scan_interval_sec)
+            interval = self.cfg.scan_interval_sec
+            if self.job_client is not None:
+                interval = max(0, interval - (time.monotonic() - started))
+            time.sleep(interval)
