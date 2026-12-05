@@ -11,6 +11,11 @@ from sqlalchemy.orm import sessionmaker
 
 logger = logging.getLogger("gc")
 
+# yb_hash_code(url) is a 16-bit hash; the frozen eviction walks it in slices of
+# this width (1024 slices per shard, ~10^4-10^5 rows each in prod).
+YB_HASH_SPACE = 65536
+FROZEN_EVICT_HASH_WIDTH = 64
+
 
 @dataclass(frozen=True)
 class FrontierGCConfig:
@@ -34,6 +39,18 @@ class FrontierGCConfig:
     run_minute_utc: int
     check_interval_sec: int
     catch_up_on_start: bool
+    # Frozen-domain eviction. True: walk the shard's primary key in
+    # yb_hash_code(url) slices (YugabyteDB) and delete frozen-domain rows slice
+    # by slice, with no ORDER BY. Every statement is a bounded primary-key range
+    # read, and rows deleted in earlier slices are never read again. False: the
+    # previous single query over all frozen domains ordered by first_seen, which
+    # sorts every eligible row of the shard and fails with temp_file_limit once
+    # a frozen domain holds several million rows (kill switch).
+    frozen_evict_hash_sliced: bool = True
+    # Stop frozen-domain eviction in a shard after this many rows per daily
+    # pass (whole batches, so up to batch_size - 1 more); later passes evict
+    # the rest. Bounds the delete/tombstone load. 0 = no limit.
+    frozen_evict_max_rows_per_shard: int = 0
 
 
 class FrontierGCService:
@@ -153,22 +170,103 @@ class FrontierGCService:
             sess.commit()
         return n
 
-    def _evict_shard(self, shard_id: int) -> dict[str, int]:
-        out = {"frozen_evicted": 0, "stale_evicted": 0}
+    def _frozen_cap_reached(self, evicted: int) -> bool:
+        cap = self.cfg.frozen_evict_max_rows_per_shard
+        return cap > 0 and evicted >= cap
 
-        # Frozen-domain frontier: drain aggressively. Uses the domain_id index.
+    def _evict_frozen_hash_sliced(self, shard_id: int) -> int:
+        """Delete frozen-domain rows older than frozen_pending_days, one
+        yb_hash_code(url) slice of the primary key at a time.
+
+        Every eligible row of a frozen domain is evicted, so the order does not
+        matter. Without ORDER BY there is no sort (the old query sorted every
+        eligible row and hit temp_file_limit), and the slice bound keeps each
+        statement a short primary-key range read: deletes leave tombstones
+        (no compaction), and a scan that restarted from the beginning of the
+        domain or table would reread all of them on every batch.
+        """
+        with self.Session() as sess:
+            domains = [
+                r[0]
+                for r in sess.execute(
+                    text(
+                        "SELECT domain_id FROM domain_state "
+                        "WHERE shard_id = :s AND discovery_frozen = TRUE "
+                        "ORDER BY domain_id"
+                    ),
+                    {"s": shard_id},
+                ).fetchall()
+            ]
+        if not domains:
+            return 0
+        tcur = self._tcur(shard_id)
+        sql = text(f"""
+            WITH picked AS (
+                SELECT url FROM {tcur}
+                WHERE yb_hash_code(url) >= :lo AND yb_hash_code(url) < :hi
+                  AND domain_id = ANY(:ids)
+                  AND should_crawl = TRUE
+                  AND first_seen < now() - make_interval(days => :days)
+                LIMIT :batch
+                FOR UPDATE SKIP LOCKED
+            )
+            DELETE FROM {tcur} WHERE url IN (SELECT url FROM picked)
+        """)
+        params = {"ids": domains, "days": self.cfg.frozen_pending_days,
+                  "batch": self.cfg.batch_size}
+        started = time.monotonic()
+        evicted = 0
+        capped = False
+        width = FROZEN_EVICT_HASH_WIDTH
+        for lo in range(0, YB_HASH_SPACE, width):
+            while True:
+                if self._frozen_cap_reached(evicted):
+                    capped = True
+                    break
+                with self.Session() as sess:
+                    n = sess.execute(sql, {**params, "lo": lo, "hi": lo + width}).rowcount
+                    sess.commit()
+                evicted += n
+                # A short batch means this slice has nothing left (or only rows
+                # another session holds, which a later pass picks up).
+                if n < self.cfg.batch_size:
+                    break
+            if capped:
+                break
+        logger.info(
+            "gc.frozen_shard_evicted",
+            extra={"event": "gc.frozen_shard_evicted", "shard_id": shard_id,
+                   "domains": len(domains), "rows": evicted, "capped": capped,
+                   "duration_s": round(time.monotonic() - started, 1)},
+        )
+        return evicted
+
+    def _evict_frozen_ordered(self, shard_id: int) -> int:
+        """Previous frozen eviction, kept behind frozen_evict_hash_sliced=False:
+        one query over all frozen domains of the shard, ordered by first_seen."""
         frozen_where = (
             "domain_id IN (SELECT domain_id FROM domain_state "
             "WHERE shard_id = :s AND discovery_frozen = TRUE) "
             "AND should_crawl = TRUE "
             "AND first_seen < now() - make_interval(days => :days)"
         )
-        while True:
+        evicted = 0
+        while not self._frozen_cap_reached(evicted):
             n = self._evict(shard_id, frozen_where,
                             {"s": shard_id, "days": self.cfg.frozen_pending_days})
-            out["frozen_evicted"] += n
+            evicted += n
             if n == 0:
                 break
+        return evicted
+
+    def _evict_shard(self, shard_id: int) -> dict[str, int]:
+        out = {"frozen_evicted": 0, "stale_evicted": 0}
+
+        # Frozen-domain frontier: drain aggressively.
+        if self.cfg.frozen_evict_hash_sliced:
+            out["frozen_evicted"] = self._evict_frozen_hash_sliced(shard_id)
+        else:
+            out["frozen_evicted"] = self._evict_frozen_ordered(shard_id)
 
         # General stale frontier the ranker never scored. Uses the partial
         # index idx_..._golden_discovery_v1_unscored(first_seen).

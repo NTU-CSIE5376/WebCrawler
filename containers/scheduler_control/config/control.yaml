@@ -42,6 +42,17 @@ gc:
   stale_pending_days: 60
   frozen_pending_days: 7
   batch_size: 5000
+  # Optional. frozen_evict_hash_sliced (default true): evict frozen-domain rows
+  # by yb_hash_code(url) slices of the primary key, without ORDER BY. The old
+  # single first_seen-ordered query sorts every eligible row of the shard and
+  # fails with temp_file_limit (1 GB) once a frozen domain holds several
+  # million rows. Kill switch: GC_FROZEN_EVICT_HASH_SLICED=false.
+  # frozen_evict_max_rows_per_shard (default 0 = no limit; env
+  # GC_FROZEN_EVICT_MAX_ROWS_PER_SHARD) caps frozen eviction per shard per daily
+  # pass. Startup logs gc.frozen_evict.hash_sliced|ordered; each shard with
+  # frozen domains logs gc.frozen_shard_evicted.
+  # frozen_evict_hash_sliced: true
+  # frozen_evict_max_rows_per_shard: 0
 
   # Daily UTC schedule, offset from accounting (03:00) to avoid overlap.
   run_hour_utc: 4
