@@ -30,10 +30,10 @@ For each domain `i` and step `t`.
 The offerer estimates actual drain from successive unfinished-job inventories.
 It adds its own acknowledged submissions to the previous outstanding count
 and subtracts the latest count. A domain must have unfinished work at both
-readings. The offerer smooths successive drain estimates and weights measured
-drain at 75% when both it and the latency estimate are available. With neither
-source of feedback, the forecast assumes zero drain and uses the eight-URL
-probe target. Feedback measures latency through
+readings. The offerer smooths successive drain estimates and uses the
+latency-based forecast when an inventory-based rate is unavailable. With
+neither source of feedback, the forecast assumes zero drain and uses the
+eight-URL probe target. Feedback measures latency through
 crawler output and checkpoint completion. Crawler policy settings and scores
 stay on their respective sides of the API.
 
@@ -62,24 +62,23 @@ URLs. The offerer splits large claims into requests of at most
 
 ## Objective and fallback
 
-Maximize the discounted sum of admitted URL value minus queue overload, plus
-one exploration bonus per domain receiving work. The objective also rewards forecast completions up to the cumulative soft
-QPS target at each step. By default the target is 50 completions per second,
-or 3,000 by the first 60-second step and 9,000 by the third. Existing queued work
-counts when it is forecast to complete. The schedule can fall short when supply
-or forecast capacity is limited and can exceed the target when URL value
-justifies it. Pending changes reflect API job completions, which include
-failed URLs and can also reflect job removal. The offerer logs modeled QPS and
-observed per-domain drain for comparison. Each future step is discounted by another factor of 0.85. The exploration bonus is proportional to
-the domain's URL value and the probe size and decreases as observations
-accumulate.
+Each step rewards admitted URL value and cumulative forecast completions up to
+the soft QPS target, discounted by 0.85 per step. The default target is 3,000
+completions by the first 60-second step and 9,000 by the third. The controller
+can fall short or exceed the target. Observed drain measures checkpointed jobs,
+including failed URLs, and can also reflect job removal.
 
-The overload penalty charges only what the allocation adds above the queue
-forecast with no new offers. Its cost per additional URL rises from 0.2 to
-0.8 to 3.2 as the queue crosses `T_i`, `2T_i`, and `3T_i`. Unavoidable
-overload from existing URLs consumes the cheaper bands without adding a
-constant cost to the solver's objective. New allocations can exceed the soft
-target when their value justifies it.
+A single linear penalty charges 1.25 per queued URL above both the soft queue
+target and the backlog expected with no new offers. This leaves one overload
+variable per domain and step. Only previously inactive domains need an
+activation binary to enforce the inventory limit. There is no exploration bonus.
+The eight-URL reserve provides a probe for domains without a completion estimate.
+
+A second linear penalty charges 0.2 per URL of change in the total offer
+between steps. The first planned refill is compared with the previous count
+actually published by the offerer. This discourages alternating large and small
+refills without making the previous offer size a constraint. The greedy plan
+uses the same objective and the same hard limits.
 
 Before solving, the offerer builds a feasible horizon by assigning URLs in
 descending marginal value at each step and carrying its forecast queues
@@ -100,7 +99,6 @@ During migration, set `offerer.job_api_url` and first enable job input on the
 matching crawlers after draining existing work. An empty API URL selects the
 legacy file feed until the crawler retirement layer. Planner controls are
 `scan_interval_sec`, `job_planning_horizon_sec`, `job_probe_urls`,
-`job_overload_penalty`, `job_target_qps` (zero disables the QPS objective),
-`job_allocation_method`, and
-`job_mip_time_limit_sec`. Inventory controls are `job_url_budget`,
+`job_target_qps` (zero disables the QPS objective), `job_allocation_method`,
+and `job_mip_time_limit_sec`. Inventory controls are `job_url_budget`,
 `max_outstanding_job_urls`, and `max_domain_files`.

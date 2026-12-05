@@ -61,6 +61,9 @@ def test_api_refill_can_allocate_multiple_requests_to_one_domain(tmp_path, outst
 
 def test_offerer_submits_ingest_jobs_with_bounded_outstanding_work(tmp_path):
     svc, selector = service(tmp_path, 7)
+    svc.job_client.performance.return_value = {
+        1944: dict(service_latency_sec=1, observed_parallelism=1, samples=60),
+    }
     result = svc._refill_once_if_needed()
     assert result["picked_urls"] == 3
     assert selector.claim_domain_urls.call_args.kwargs["per_domain_cap"] == 3

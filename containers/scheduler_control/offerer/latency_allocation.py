@@ -10,7 +10,8 @@ log = logging.getLogger("offerer")
 _DISCOUNT = 0.85
 _QUEUE_BUFFER_STEPS = 2
 _MAX_STEPS = 24
-_SLOPES = (1, 4, 16)
+_QUEUE_COST = 1.25
+_OFFER_CHANGE_COST = 0.2
 _COMPLETION_VALUE = 1.0
 
 
@@ -28,32 +29,16 @@ class _Domain:
     domain_id: int
     frontier: int
     value: float
-    bonus: float
     pending: int
     completions: float
     target: float
-
-    def bands(self, step):
-        """Remaining widths of the first two penalty bands after baseline work."""
-        queued = max(0, self.pending - step * self.completions)
-        excess = max(0, queued - self.target)
-        return (
-            max(0, self.target - excess),
-            max(0, min(self.target, 2 * self.target - excess)),
-        )
 
     def penalty_start(self, step):
         baseline = max(0, self.pending - step * self.completions)
         return max(baseline, self.target)
 
     def penalty(self, queued, step):
-        excess = max(0, queued - self.penalty_start(step))
-        first, second = self.bands(step)
-        return (
-            min(excess, first)
-            + 4 * min(max(0, excess - first), second)
-            + 16 * max(0, excess - first - second)
-        )
+        return max(0, queued - self.penalty_start(step))
 
 
 @dataclass(frozen=True)
@@ -63,8 +48,8 @@ class _Problem:
     refill_budget: int
     candidate_queue_limit: int
     free_domains: int
-    overload_penalty: float
     completion_target: float
+    previous_offers: int
 
     def forecast(self, schedule):
         queued = [domain.pending for domain in self.domains]
@@ -83,21 +68,23 @@ class _Problem:
         seen = set()
         free_domains = self.free_domains
         objective = 0.0
+        previous_offers = self.previous_offers
         for step, actions in enumerate(schedule):
             total = sum(actions)
             if total > self.refill_budget or sum(queued) + total > self.candidate_queue_limit + 1e-7:
                 return None
+            objective -= _DISCOUNT**step * _OFFER_CHANGE_COST * abs(total - previous_offers)
+            previous_offers = total
             for i, (domain, amount) in enumerate(zip(self.domains, actions)):
                 if not 0 <= amount <= remaining[i]:
                     return None
                 if amount and i not in seen:
                     seen.add(i)
                     free_domains -= int(domain.pending == 0)
-                    objective += domain.bonus
                 remaining[i] -= amount
                 after = queued[i] + amount
                 objective += _DISCOUNT**step * (
-                    domain.value * amount - self.overload_penalty * domain.penalty(after, step)
+                    domain.value * amount - _QUEUE_COST * domain.penalty(after, step)
                 )
                 queued[i] = max(0, after - domain.completions)
             if free_domains < 0:
@@ -120,17 +107,15 @@ class _Problem:
         free_domains = self.free_domains
         schedule = []
         completed_before = 0.0
+        previous_offers = self.previous_offers
         for step in range(self.steps):
             limit = min(self.refill_budget, math.floor(self.candidate_queue_limit - sum(queued) + 1e-7))
             actions = [0] * len(self.domains)
             schedule.append(actions)
             completions = sum(min(before, domain.completions) for before, domain in zip(queued, self.domains))
             shortfall = max(0, (step + 1) * self.completion_target - completed_before - completions)
-            boundaries = []
-            for domain in self.domains:
-                start = domain.penalty_start(step)
-                first, second = domain.bands(step)
-                boundaries.append((start, start + first, start + first + second))
+            offered = 0
+            boundaries = [domain.penalty_start(step) for domain in self.domains]
 
             def completion_gain(i, amount):
                 before = queued[i] + actions[i]
@@ -139,16 +124,11 @@ class _Problem:
             def next_offer(i):
                 domain = self.domains[i]
                 before = queued[i] + actions[i]
-                gain = _DISCOUNT**step * (
+                gain = (
                     domain.value + _COMPLETION_VALUE * min(shortfall, completion_gain(i, 1))
-                    - self.overload_penalty
-                    * (domain.penalty(before + 1, step) - domain.penalty(before, step))
+                    - _QUEUE_COST * (domain.penalty(before + 1, step) - domain.penalty(before, step))
                 )
-                if i not in seen:
-                    return -gain - domain.bonus, i, 1
-                # All whole URLs before the next breakpoint have the same gain.
-                whole = next((math.floor(boundary - before) for boundary in boundaries[i]
-                              if boundary > before), remaining[i])
+                whole = math.floor(boundaries[i] - before) if boundaries[i] > before else remaining[i]
                 if shortfall and completion_gain(i, 1):
                     whole = min(whole, math.floor(min(domain.completions - before, shortfall)))
                 return -gain, i, max(1, whole)
@@ -158,8 +138,12 @@ class _Problem:
             heapq.heapify(heap)
             while limit > 0 and heap:
                 cost, i, block = heapq.heappop(heap)
-                if cost >= 0:
+                toward_previous = previous_offers - offered
+                move_cost = -_OFFER_CHANGE_COST if toward_previous > 0 else _OFFER_CHANGE_COST
+                if cost + move_cost >= 0:
                     break
+                if toward_previous > 0:
+                    block = min(block, toward_previous)
                 if i not in seen:
                     if not self.domains[i].pending and free_domains == 0:
                         eligible.remove(i)
@@ -170,6 +154,7 @@ class _Problem:
                 previous_shortfall = shortfall
                 shortfall = max(0, shortfall - completion_gain(i, amount))
                 actions[i] += amount
+                offered += amount
                 remaining[i] -= amount
                 limit -= amount
                 if not remaining[i]:
@@ -183,6 +168,7 @@ class _Problem:
             available = [before + amount for before, amount in zip(queued, actions)]
             done = [min(after, domain.completions) for domain, after in zip(self.domains, available)]
             completed_before += sum(done)
+            previous_offers = offered
             queued = [after - count for after, count in zip(available, done)]
         return schedule
 
@@ -192,19 +178,20 @@ class _Problem:
         from scipy.sparse import coo_matrix
 
         count = len(self.domains)
-        actions = np.arange(self.steps * count).reshape(self.steps, count)
-        selected = np.arange(actions.size, actions.size + count)
-        queues = np.arange(actions.size + count, 2 * actions.size + count).reshape(actions.shape)
-        bands = np.arange(2 * actions.size + count, 5 * actions.size + count).reshape(*actions.shape, 3)
-        served = np.arange(5 * actions.size + count, 6 * actions.size + count).reshape(actions.shape)
-        credited = np.arange(6 * actions.size + count, 6 * actions.size + count + self.steps)
-        size = 6 * actions.size + count + self.steps
+        shape = (self.steps, count)
+        domain_steps = self.steps * count
+        actions, queues, served, excess = np.arange(4 * domain_steps).reshape(4, *shape)
+        credited, changes = np.arange(4 * domain_steps, 4 * domain_steps + 2 * self.steps).reshape(2, self.steps)
+        inactive = {i: 4 * domain_steps + 2 * self.steps + offset
+                    for offset, i in enumerate(i for i, domain in enumerate(self.domains) if not domain.pending)}
+        size = 4 * domain_steps + 2 * self.steps + len(inactive)
         costs = np.zeros(size)
         upper = np.full(size, np.inf)
         integrality = np.zeros(size)
         integrality[actions.ravel()] = 1
-        integrality[selected] = 1
-        upper[selected] = 1
+        activation = list(inactive.values())
+        integrality[activation] = 1
+        upper[activation] = 1
         row_ids, col_ids, coefficients, lower, limits = [], [], [], [], []
 
         def constrain(terms, limit, *, minimum=-np.inf):
@@ -215,8 +202,7 @@ class _Problem:
             lower.append(minimum)
             limits.append(limit)
 
-        constrain(((selected[i], 1) for i, domain in enumerate(self.domains) if not domain.pending),
-                  self.free_domains)
+        constrain(((index, 1) for index in activation), self.free_domains)
         baseline = self.forecast([[0] * count] * self.steps)
         baseline_cumulative = 0.0
         for step, unavoidable in enumerate(baseline):
@@ -227,20 +213,28 @@ class _Problem:
             costs[credited[step]] = -_DISCOUNT**step * _COMPLETION_VALUE
             constrain([(credited[step], 1)] + [(d, -1) for d in served[:step + 1].ravel()],
                       -lower_credit)
+            costs[changes[step]] = _DISCOUNT**step * _OFFER_CHANGE_COST
+            previous = self.previous_offers if step == 0 else 0
+            difference = [(x, 1) for x in actions[step]]
+            if step:
+                difference.extend((x, -1) for x in actions[step - 1])
+            for sign in (1, -1):
+                constrain([(column, sign * weight) for column, weight in difference]
+                          + [(changes[step], -1)], sign * previous)
             constrain(((x, 1) for x in actions[step]), self.refill_budget)
             constrain(((q, 1) for q in queues[step]), self.candidate_queue_limit)
         for i, domain in enumerate(self.domains):
             domain_actions = [(x, 1) for x in actions[:, i]]
-            constrain(domain_actions + [(selected[i], -domain.frontier)], 0)
-            constrain([(x, -1) for x in actions[:, i]] + [(selected[i], 1)], 0)
-            costs[selected[i]] = -domain.bonus
+            if i in inactive:
+                constrain(domain_actions + [(inactive[i], -domain.frontier)], 0)
+            else:
+                constrain(domain_actions, domain.frontier)
             upper[actions[:, i]] = min(domain.frontier, self.refill_budget)
             for step in range(self.steps):
-                x, q, slack = actions[step, i], queues[step, i], bands[step, i]
+                x, q, slack = actions[step, i], queues[step, i], excess[step, i]
                 discount = _DISCOUNT**step
                 costs[x] = -discount * domain.value
-                costs[slack] = [discount * self.overload_penalty * slope for slope in _SLOPES]
-                upper[slack[:2]] = domain.bands(step)
+                costs[slack] = discount * _QUEUE_COST
                 d = served[step, i]
                 upper[d] = domain.completions
                 constrain([(d, 1), (q, -1)], 0)
@@ -249,7 +243,7 @@ class _Problem:
                 else:
                     constrain([(q, 1), (x, -1), (queues[step - 1, i], -1),
                                (served[step - 1, i], 1)], 0, minimum=0)
-                constrain([(q, 1)] + [(band, -1) for band in slack], domain.penalty_start(step))
+                constrain([(q, 1), (slack, -1)], domain.penalty_start(step))
 
         matrix = coo_matrix((coefficients, (row_ids, col_ids)), shape=(len(limits), size)).tocsc()
         result = milp(c=costs, integrality=integrality, bounds=Bounds(np.zeros(size), upper),
@@ -265,7 +259,7 @@ class _Problem:
 
 def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_domains,
                   max_outstanding_urls=None, refill_interval_sec=60, horizon_sec=180,
-                  probe_urls=8, overload_penalty=0.2, method="mip", solve_seconds=15, target_qps=0):
+                  probe_urls=8, method="mip", solve_seconds=15, target_qps=0, previous_offers=0):
     """Forecast several refills and return only the action for the observed snapshot."""
     started = time.monotonic()
     if method not in ("mip", "greedy"):
@@ -300,16 +294,18 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_do
         observed = feedback.get("observed_completion_qps")
         if isinstance(observed, (int, float)) and math.isfinite(observed) and observed >= 0:
             measured_rates[str(row.domain_id)] = round(observed, 2)
-            rate = observed if modeled is None else 0.75 * observed + 0.25 * modeled
+            rate = observed
         else:
             rate = modeled or 0
         completions = min(1_000_000, refill_interval_sec * rate)
-        value = row.allocation_value / scale
-        bonus = value * probe_urls * 0.2 / (math.sqrt(samples + 1) if valid else 1)
+        # Preserve value ordering while keeping any eligible URL worth starting
+        # when the offer rate was zero and the queue still has room.
+        normalized = row.allocation_value / scale
+        value = _OFFER_CHANGE_COST + (1 - _OFFER_CHANGE_COST) * normalized
         domains.append(_Domain(
             domain_id=row.domain_id,
             frontier=min(url_budget * steps, row.available_urls) if row.available_urls is not None else url_budget,
-            value=value, bonus=bonus, pending=pending.get(row.domain_id, 0),
+            value=value, pending=pending.get(row.domain_id, 0),
             completions=completions, target=max(probe_urls, _QUEUE_BUFFER_STEPS * completions),
         ))
 
@@ -317,7 +313,7 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_do
     outside = outstanding - sum(domain.pending for domain in domains)
     active = sum(count > 0 for count in pending.values())
     problem = _Problem(domains, steps, url_budget, max_outstanding_urls - outside,
-                       max(0, max_active_domains - active), overload_penalty, completion_target)
+                       max(0, max_active_domains - active), completion_target, previous_offers)
     schedule = problem.greedy()
     objective = problem.evaluate(schedule)
     used, status, reason = "greedy", None, None
@@ -347,7 +343,7 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_do
         targets={str(domain.domain_id): round(domain.target, 2) for domain in domains},
         allocated_urls=sum(plan.values()), planning_steps=steps,
         refill_interval_sec=refill_interval_sec, target_qps=target_qps,
-        observed_completion_qps=measured_rates,
+        observed_completion_qps=measured_rates, previous_offers=previous_offers,
         predicted_qps_by_step=[round(done / refill_interval_sec, 2) for done in forecast],
         planned_urls_by_step=[sum(actions) for actions in schedule],
     )
