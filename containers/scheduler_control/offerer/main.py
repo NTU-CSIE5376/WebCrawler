@@ -77,6 +77,7 @@ def main() -> None:
         max_outstanding_job_urls=int(offerer.get("max_outstanding_job_urls", 100000)),
         job_allocation_method=str(offerer.get("job_allocation_method", "mip")),
         job_planning_horizon_sec=float(offerer.get("job_planning_horizon_sec", 180)),
+        job_target_qps=float(offerer.get("job_target_qps", 50)),
         job_probe_urls=int(offerer.get("job_probe_urls", 8)),
         job_overload_penalty=float(offerer.get("job_overload_penalty", .2)),
         job_mip_time_limit_sec=float(offerer.get("job_mip_time_limit_sec", 15)),
