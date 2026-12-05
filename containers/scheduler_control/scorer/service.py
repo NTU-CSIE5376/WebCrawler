@@ -27,6 +27,7 @@ class MglScoringUnavailable(Exception):
 # ranker must not overwrite. Both inject scripts stamp url_score_updated_at, so
 # without this the steering TTL refresh would rescore them after a few days.
 MANUAL_PRIORITY_EXCLUDED = "(url_score IS NULL OR url_score <= 1.0)"
+UNSCORED_QUERIES = ("lateral", "hint", "single_scan")
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,21 @@ class GoldenDiscoveryRankerConfig:
     #     within this many log-odds of it (only url_score_updated_at advances, so
     #     the offerer's url_score index entry is not rewritten). 0 = always write.
     score_change_min_dlogit: float = 0.0
+    #   unscored_query: candidate search in unscored_only mode (no rescore_before,
+    #     rescore_ttl_days=0). With stale stats (the unscored partial index reads as
+    #     ~0 rows) the planner runs every per-domain LATERAL loop on the
+    #     first_seen-keyed unscored partial index, re-reading all unscored rows of
+    #     the shard per domain (118 domains x ~50k rows = 117 s on shard 217, 12/03).
+    #       "lateral"     the original query, unchanged (default).
+    #       "hint"        the same LATERAL query with a pg_hint_plan IndexScan on the
+    #                     per-domain rescore index it was designed for.
+    #       "single_scan" read the shard's unscored rows once, joined with domain_state.
+    #     Other modes always use the LATERAL query.
+    unscored_query: str = "lateral"
+    #   unscored_fallback_minutes: with unscored_query="hint", a statement timeout on a
+    #     shard switches that shard to "single_scan" for this many minutes (per
+    #     worker), then hint is tried again. 0 = no fallback.
+    unscored_fallback_minutes: int = 60
     # Per SQL statement, local to the scoring transaction.
     statement_timeout_sec: int = 30
 
@@ -113,6 +129,8 @@ class GoldenDiscoveryRankerService:
     ):
         if cfg.statement_timeout_sec <= 0:
             raise ValueError("statement_timeout_sec must be positive")
+        if cfg.unscored_query not in UNSCORED_QUERIES:
+            raise ValueError(f"unscored_query must be one of {UNSCORED_QUERIES}, got {cfg.unscored_query!r}")
         self.cfg = cfg
         self.Session = Session
         self.scorer = scorer
@@ -126,6 +144,8 @@ class GoldenDiscoveryRankerService:
         # TTL 0 a legacy-scored row would never be revisited). The legacy scorer stays loaded only
         # for an explicit rollback (mgl_live off); scorer=None is MGL-only mode (main.load_scorers).
         self.mgl_live = mgl_live and shadow_scorer is not None
+        self._last_variant: dict[int, str] = {}
+        self._fallback_until: dict[int, float] = {}
 
     @staticmethod
     def _table(shard_id: int) -> str:
@@ -185,6 +205,81 @@ class GoldenDiscoveryRankerService:
         else:
             gates += " AND u.url_score_updated_at IS NULL"
 
+        variant = self._unscored_variant(shard_id)
+        self._last_variant[shard_id] = variant
+        if variant == "hint":
+            self._discover_lateral_hinted(cur, table, gates, gate_params, shard_id)
+        elif variant == "single_scan":
+            # Same order as the LATERAL query: its per-domain LIMIT equals the outer LIMIT, so
+            # dropping it changes nothing; the shard's unscored rows are read once.
+            cur.execute(
+                f"""
+                SELECT u.url
+                FROM {table} u
+                JOIN domain_state d ON d.domain_id = u.domain_id
+                WHERE {gates}
+                  AND d.shard_id = %s AND d.domain_score > 0
+                ORDER BY d.domain_score DESC,
+                         u.url_score_updated_at ASC NULLS FIRST
+                LIMIT %s
+                """,
+                tuple(gate_params + [shard_id, self.cfg.batch_size]),
+            )
+        else:
+            self._discover_lateral(cur, table, gates, gate_params, shard_id)
+        candidates = [row[0] for row in cur.fetchall()]
+        if not candidates:
+            return []
+        return self._claim(cur, table, gates, gate_params, shard_id, candidates)
+
+    @property
+    def unscored_only(self) -> bool:
+        return not self.cfg.rescore_before and self.cfg.rescore_ttl_days <= 0
+
+    def _unscored_variant(self, shard_id: int) -> str:
+        if not self.unscored_only:
+            return "lateral"
+        if (self.cfg.unscored_query == "hint"
+                and self._fallback_until.get(shard_id, 0.0) > time.monotonic()):
+            return "single_scan"
+        return self.cfg.unscored_query
+
+    def _note_timeout(self, shard_id: int) -> None:
+        """A statement timeout on a hinted shard switches it to single_scan for a while."""
+        if self._unscored_variant(shard_id) != "hint" or self.cfg.unscored_fallback_minutes <= 0:
+            return
+        self._fallback_until[shard_id] = time.monotonic() + self.cfg.unscored_fallback_minutes * 60
+        logger.warning(
+            "golden_discovery_ranker_v1.unscored_fallback",
+            extra={"event": "golden_discovery_ranker_v1.unscored_fallback", "worker_id": self.cfg.worker_id,
+                   "shard_id": shard_id, "from_query": "hint", "to_query": "single_scan",
+                   "minutes": self.cfg.unscored_fallback_minutes, "reason": "statement_timeout"},
+        )
+
+    def _discover_lateral_hinted(self, cur, table: str, gates: str, gate_params: list,
+                                 shard_id: int) -> None:
+        # Distinct aliases (uc inside, x outside): pg_hint_plan ignores a hint whose alias is ambiguous.
+        inner = gates.replace("u.", "uc.")
+        cur.execute(
+            f"""/*+ IndexScan(uc idx_{table}_golden_discovery_v2_rescore) */
+            SELECT x.url
+            FROM domain_state d
+            CROSS JOIN LATERAL (
+                SELECT uc.url, uc.url_score_updated_at
+                FROM {table} uc
+                WHERE uc.domain_id = d.domain_id AND {inner}
+                ORDER BY uc.url_score_updated_at ASC NULLS FIRST
+                LIMIT %s
+            ) x
+            WHERE d.shard_id = %s AND d.domain_score > 0
+            ORDER BY d.domain_score DESC,
+                     x.url_score_updated_at ASC NULLS FIRST
+            LIMIT %s
+            """,
+            tuple(gate_params + [self.cfg.batch_size, shard_id, self.cfg.batch_size]),
+        )
+
+    def _discover_lateral(self, cur, table: str, gates: str, gate_params: list, shard_id: int) -> None:
         cur.execute(
             f"""
             SELECT u.url
@@ -203,10 +298,9 @@ class GoldenDiscoveryRankerService:
             """,
             tuple(gate_params + [self.cfg.batch_size, shard_id, self.cfg.batch_size]),
         )
-        candidates = [row[0] for row in cur.fetchall()]
-        if not candidates:
-            return []
 
+    def _claim(self, cur, table: str, gates: str, gate_params: list, shard_id: int,
+               candidates: list[str]) -> list:
         # Recheck all gates on the live base rows, and return their current
         # feature values. Concurrent workers skip each other's claims;
         # rows changed between discovery and locking are not blindly scored.
@@ -325,7 +419,8 @@ class GoldenDiscoveryRankerService:
                 "score_writes": len(rows),
                 "score_unchanged": len(touch),
                 "duration_s": round(time.monotonic() - started, 3),
-                "query_variant": "bounded_claim_once_v2",
+                "query_variant": {"hint": "unscored_hint_v1", "single_scan": "unscored_single_scan_v1"}.get(
+                    self._last_variant.get(shard_id, "lateral"), "bounded_claim_once_v2"),
                 "model": model,
             },
         )
@@ -420,6 +515,7 @@ class GoldenDiscoveryRankerService:
                     count = self._score_batch(shard_id)
                 except QueryCanceled:
                     # _score_batch has rolled back before visiting another shard.
+                    self._note_timeout(shard_id)
                     logger.warning(
                         "golden_discovery_ranker_v1.statement_timeout",
                         extra={"event": "golden_discovery_ranker_v1.statement_timeout",

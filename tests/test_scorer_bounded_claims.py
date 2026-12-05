@@ -106,3 +106,83 @@ def test_statement_timeout_cannot_be_disabled():
     for value in (0, -1):
         with pytest.raises(ValueError, match="statement_timeout_sec"):
             ranker(statement_timeout_sec=value)
+
+
+# --- unscored_only query variants (unscored_query) and timeout fallback ---
+
+def test_unscored_lateral_default_keeps_the_query():
+    cur = Cursor([[]])
+    r = ranker(rescore_ttl_days=0)
+    assert r.cfg.unscored_query == "lateral"
+    r._claim_steering_batch(cur, 7)
+    query, params = cur.executed[0]
+    assert "CROSS JOIN LATERAL" in query and "/*+" not in query
+    assert params == (3, 3, 7, 3)
+
+
+def test_single_scan_reads_the_unscored_rows_once():
+    a = ("a", 1, 0, "anchor-a")
+    cur = Cursor([[("a",)], [a]])
+    assert ranker(rescore_ttl_days=0, unscored_query="single_scan")._claim_steering_batch(cur, 7) == [a]
+    discovery, claim = cur.executed
+    assert "LATERAL" not in discovery[0] and "FOR UPDATE" not in discovery[0]
+    assert "JOIN domain_state d ON d.domain_id = u.domain_id" in discovery[0]
+    assert "u.url_score_updated_at IS NULL" in discovery[0]
+    assert discovery[1] == (3, 7, 3)
+    assert "FOR UPDATE OF u SKIP LOCKED" in claim[0] and claim[1] == (3, ["a"], 7, 3)
+
+
+def test_hint_pins_the_rescore_index_with_unambiguous_aliases():
+    cur = Cursor([[]])
+    ranker(rescore_ttl_days=0, unscored_query="hint")._claim_steering_batch(cur, 7)
+    query, params = cur.executed[0]
+    assert query.lstrip().startswith("/*+ IndexScan(uc idx_url_state_current_007_golden_discovery_v2_rescore) */")
+    assert "FROM url_state_current_007 uc" in query and "uc.domain_id = d.domain_id" in query
+    assert "uc.url_score_updated_at IS NULL" in query and " u." not in query.split("CROSS JOIN LATERAL")[1]
+    assert params == (3, 3, 7, 3)
+
+
+def test_variants_only_apply_to_unscored_only_mode():
+    for q in ("hint", "single_scan"):
+        for kwargs in ({"rescore_ttl_days": 5}, {"rescore_before": "2026-12-01T06:54:00+00:00"}):
+            cur = Cursor([[]])
+            ranker(unscored_query=q, **kwargs)._claim_steering_batch(cur, 7)
+            assert "CROSS JOIN LATERAL" in cur.executed[0][0] and "/*+" not in cur.executed[0][0]
+
+
+def test_unknown_unscored_query_is_rejected():
+    import pytest
+    with pytest.raises(ValueError):
+        ranker(unscored_query="fast")
+
+
+def test_hint_timeout_falls_back_to_single_scan_per_shard(monkeypatch, caplog):
+    from psycopg2.errors import QueryCanceled
+    clock = [1000.0]
+    monkeypatch.setattr(service.time, "monotonic", lambda: clock[0])
+    r = ranker(rescore_ttl_days=0, unscored_query="hint", unscored_fallback_minutes=60)
+    calls = []
+
+    def score_batch(shard_id):
+        calls.append((shard_id, r._unscored_variant(shard_id)))
+        if shard_id == 7 and calls[-1][1] == "hint":
+            raise QueryCanceled()
+        return 0
+    monkeypatch.setattr(r, "_score_batch", score_batch)
+    monkeypatch.setattr(r, "_shard_ids", lambda: [7, 8])
+    with caplog.at_level("WARNING"):
+        r.run_once()
+    assert calls == [(7, "hint"), (8, "hint")]
+    assert any(getattr(x, "event", "") == "golden_discovery_ranker_v1.unscored_fallback" and x.shard_id == 7
+               for x in caplog.records)
+    calls.clear(); r.run_once()
+    assert calls == [(7, "single_scan"), (8, "hint")]
+    clock[0] += 3601
+    calls.clear(); r.run_once()
+    assert calls[0] == (7, "hint")
+
+
+def test_fallback_disabled_keeps_hint():
+    r = ranker(rescore_ttl_days=0, unscored_query="hint", unscored_fallback_minutes=0)
+    r._note_timeout(7)
+    assert r._unscored_variant(7) == "hint"
