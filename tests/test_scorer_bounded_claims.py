@@ -186,3 +186,72 @@ def test_fallback_disabled_keeps_hint():
     r = ranker(rescore_ttl_days=0, unscored_query="hint", unscored_fallback_minutes=0)
     r._note_timeout(7)
     assert r._unscored_variant(7) == "hint"
+
+
+# --- unscored_all_domains: second stage for domain_score = 0 / unregistered domains ---
+
+def test_all_domains_off_by_default_keeps_unscored_only_queries():
+    for q in ("lateral", "hint", "single_scan"):
+        cur = Cursor([[]])
+        r = ranker(rescore_ttl_days=0, unscored_query=q)
+        assert r.cfg.unscored_all_domains is False
+        assert r._claim_steering_batch(cur, 7) == []
+        assert len(cur.executed) == 1
+        assert "LEFT JOIN" not in cur.executed[0][0]
+
+
+def test_all_domains_skips_second_stage_when_first_stage_has_candidates():
+    a = ("a", 1, 0, "anchor-a")
+    cur = Cursor([[("a",)], [a]])
+    r = ranker(rescore_ttl_days=0, unscored_query="hint", unscored_all_domains=True)
+    assert r._claim_steering_batch(cur, 7) == [a]
+    assert len(cur.executed) == 2
+    assert all("LEFT JOIN" not in q for q, _ in cur.executed)
+    assert r._last_variant[7] == "hint"
+
+
+def test_all_domains_second_stage_claims_zero_and_unregistered_domains():
+    z = ("z", 1, 0, "anchor-z")
+    cur = Cursor([[], [("z",), ("y",)], [z]])
+    r = ranker(rescore_ttl_days=0, unscored_query="hint", unscored_all_domains=True)
+    assert r._claim_steering_batch(cur, 7) == [z]
+    first, discovery, claim = cur.executed
+    assert "d.domain_score > 0" in first[0]
+    for q in (discovery[0], claim[0]):
+        assert "FROM url_state_current_007 u" in q
+        assert "LEFT JOIN domain_state d ON d.domain_id = u.domain_id" in q
+        assert "COALESCE(d.domain_score, 0) <= 0" in q
+        assert "u.url_score_updated_at IS NULL" in q and "url_score <= 1.0" in q
+        assert "ORDER BY u.first_seen ASC" in q
+        assert "d.domain_score > 0" not in q and "d.shard_id" not in q
+    assert "FOR UPDATE" not in discovery[0] and "FOR UPDATE OF u SKIP LOCKED" in claim[0]
+    assert discovery[1] == (3, 3)
+    assert claim[1] == (3, ["z", "y"], 3)
+    assert r._last_variant[7] == "zero_tier"
+
+
+def test_all_domains_empty_second_stage_does_not_claim():
+    cur = Cursor([[], []])
+    r = ranker(rescore_ttl_days=0, unscored_all_domains=True)
+    assert r._claim_steering_batch(cur, 7) == []
+    assert len(cur.executed) == 2
+
+
+def test_all_domains_only_applies_to_unscored_only_mode():
+    for kwargs in ({"rescore_ttl_days": 5}, {"rescore_before": "2026-12-01T06:54:00+00:00"}):
+        cur = Cursor([[]])
+        assert ranker(unscored_all_domains=True, **kwargs)._claim_steering_batch(cur, 7) == []
+        assert len(cur.executed) == 1
+
+
+def test_second_stage_timeout_does_not_switch_hint_to_single_scan(monkeypatch):
+    from psycopg2.errors import QueryCanceled
+    r = ranker(rescore_ttl_days=0, unscored_query="hint", unscored_all_domains=True)
+
+    def score_batch(shard_id):
+        r._last_variant[shard_id] = "zero_tier"   # first stage done, second stage timed out
+        raise QueryCanceled()
+    monkeypatch.setattr(r, "_score_batch", score_batch)
+    monkeypatch.setattr(r, "_shard_ids", lambda: [7])
+    r.run_once()
+    assert r._unscored_variant(7) == "hint"

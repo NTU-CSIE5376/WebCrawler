@@ -396,6 +396,89 @@ class RankerClaimDatabaseTest(unittest.TestCase):
         self.assertIn("idx_url_state_current_000_golden_discovery_v2_rescore", plan)
         self.assertNotIn("golden_discovery_v1_unscored", plan)
 
+    def _zero_tier_fixture(self):
+        """Domain 1 (score 4) has 2 NULL rows. Domain 5 (score 0) and domain 6 (no domain_state
+        row) have NULL rows plus a scored, a manual-priority and a too-young row each."""
+        now = datetime.now(timezone.utc)
+        with self.admin.cursor() as cur:
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NULL WHERE url=ANY(%s)",
+                        ([self.url(1, 0), self.url(1, 1)],))
+            cur.execute("INSERT INTO domain_state VALUES (5, 0, 0.0)")
+            rows = []
+            for d in (5, 6):
+                for i in range(3):   # NULL, eligible; first_seen interleaves the two domains
+                    rows.append((self.url(d, i), d, True, now - timedelta(days=30 - 2 * i - (d - 5)),
+                                 None, None, 1, 0, ""))
+                rows.append((self.url(d, 10), d, True, now - timedelta(days=40), .3, now - timedelta(days=1), 1, 0, ""))
+                rows.append((self.url(d, 11), d, True, now - timedelta(days=40), 3.0, None, 1, 0, ""))
+                rows.append((self.url(d, 12), d, True, now, None, None, 1, 0, ""))
+            execute_values(cur, "INSERT INTO url_state_current_000 VALUES %s", rows)
+        zero_order = sorted([(d, i) for d in (5, 6) for i in range(3)], key=lambda k: -(30 - 2 * k[1] - (k[0] - 5)))
+        return [self.url(d, i) for d, i in zero_order]
+
+    def _score_next(self, kw):
+        """Claim one batch of 100, release the locks, then mark those rows scored."""
+        conn = self.connection()
+        rows = self.claim(conn, 100, **kw)
+        conn.rollback()
+        self._score(rows)
+
+    def _score(self, rows):
+        with self.admin.cursor() as cur:
+            cur.execute("UPDATE url_state_current_000 SET url_score=.5, url_score_updated_at=NOW() WHERE url=ANY(%s)",
+                        ([r[0] for r in rows],))
+
+    def test_unscored_all_domains_scores_zero_tier_after_top_tier(self):
+        zero_order = self._zero_tier_fixture()
+        kw = dict(rescore_ttl_days=0, min_age_days=1, unscored_all_domains=True)
+        for q in ("lateral", "hint", "single_scan"):
+            with self.subTest(unscored_query=q):
+                conn = self.connection()
+                # Stage 1 first: only the domain_score > 0 rows while any are eligible.
+                first = self.claim(conn, 100, unscored_query=q, **kw)
+                conn.rollback()
+                self.assertEqual(sorted(r[0] for r in first), [self.url(1, 0), self.url(1, 1)])
+        self._score_next(kw)
+        # Stage 2: domain_score = 0 and unregistered, oldest first_seen first, gates kept
+        # (no scored, manual-priority or too-young rows).
+        for q in ("lateral", "hint", "single_scan"):
+            with self.subTest(unscored_query=q, stage=2):
+                conn = self.connection()
+                got = self.claim(conn, 100, unscored_query=q, **kw)
+                conn.rollback()
+                self.assertEqual([r[0] for r in got], zero_order)
+                conn = self.connection()
+                self.assertEqual([r[0] for r in self.claim(conn, 4, unscored_query=q, **kw)], zero_order[:4])
+                conn.rollback()
+        self._score_next(kw)
+        conn = self.connection()
+        self.assertEqual(self.claim(conn, 100, **kw), [])
+
+    def test_unscored_without_all_domains_never_reaches_zero_tier(self):
+        # Regression: the original scope stops at domain_score > 0 and leaves these rows NULL forever.
+        self._zero_tier_fixture()
+        kw = dict(rescore_ttl_days=0, min_age_days=1)
+        self._score_next(kw)
+        for q in ("lateral", "hint", "single_scan"):
+            conn = self.connection()
+            self.assertEqual(self.claim(conn, 100, unscored_query=q, **kw), [])
+            conn.rollback()
+        with self.admin.cursor() as cur:
+            cur.execute("""SELECT count(*) FROM url_state_current_000
+                           WHERE domain_id IN (5, 6) AND url_score_updated_at IS NULL""")
+            self.assertEqual(cur.fetchone()[0], 10)
+
+    def test_zero_tier_concurrent_workers_claim_disjoint_rows(self):
+        zero_order = self._zero_tier_fixture()
+        kw = dict(rescore_ttl_days=0, min_age_days=1, unscored_all_domains=True)
+        self._score_next(kw)
+        a, b = self.connection(), self.connection()
+        got_a = [r[0] for r in self.claim(a, 2, **kw)]
+        got_b = [r[0] for r in self.claim(b, 4, **kw)]
+        # b's search sees a's two rows first; SKIP LOCKED leaves it the next two (a partial batch).
+        self.assertEqual(got_a, zero_order[:2])
+        self.assertEqual(got_b, zero_order[2:4])
+
     @unittest.skipUnless(os.environ.get("RANKER_CLAIM_TEST_LARGE"),"set RANKER_CLAIM_TEST_LARGE for 1000-row lock comparison")
     def test_thousand_row_lock_comparison(self):
         self.reset(domains=8,per_domain=2000)
