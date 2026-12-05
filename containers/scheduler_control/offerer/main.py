@@ -79,7 +79,6 @@ def main() -> None:
         job_planning_horizon_sec=float(offerer.get("job_planning_horizon_sec", 180)),
         job_target_qps=float(offerer.get("job_target_qps", 50)),
         job_probe_urls=int(offerer.get("job_probe_urls", 8)),
-        job_overload_penalty=float(offerer.get("job_overload_penalty", .2)),
         job_mip_time_limit_sec=float(offerer.get("job_mip_time_limit_sec", 15)),
         peek_multiplier=int(offerer.get("peek_multiplier", 3)),
         peek_hard_cap=int(offerer.get("peek_hard_cap", 1000)),

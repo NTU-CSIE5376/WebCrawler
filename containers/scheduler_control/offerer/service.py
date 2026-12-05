@@ -63,7 +63,6 @@ class OffererConfig:
     job_planning_horizon_sec: float = 180
     job_probe_urls: int = 8
     job_target_qps: float = 50
-    job_overload_penalty: float = .2
     job_mip_time_limit_sec: float = 15
 
     def __post_init__(self):
@@ -74,7 +73,7 @@ class OffererConfig:
         if self.job_allocation_method not in ("mip", "greedy"):
             raise ValueError("Job allocation must be mip or greedy")
         if any(not math.isfinite(v) or v <= 0 for v in
-               (self.job_planning_horizon_sec,self.job_probe_urls,self.job_overload_penalty,self.job_mip_time_limit_sec)):
+               (self.job_planning_horizon_sec, self.job_probe_urls, self.job_mip_time_limit_sec)):
             raise ValueError("Job planning parameters must be finite and positive")
         if not math.isfinite(self.job_target_qps) or self.job_target_qps < 0:
             raise ValueError("job_target_qps must be finite and nonnegative")
@@ -172,6 +171,7 @@ class OffererService:
             if entries:
                 # A replayed outbox can span multiple snapshots or already-accepted chunks.
                 self._job_inventory = None
+                self._offered_since_snapshot.clear()
                 self._observed_completion_qps.clear()
             for pending in entries:
                 self._dispatch_outbox(pending, json.loads(pending.read_text()), reconcile=True)
@@ -201,6 +201,7 @@ class OffererService:
 
     def _refill_jobs(self):
         pending, outstanding = self.job_client.inventory_by_domain()
+        previous_offers = sum(self._offered_since_snapshot.values())
         self._observe_job_completions(pending, time.monotonic())
         budget = max(0, min(self.cfg.job_url_budget, self.cfg.max_outstanding_job_urls - outstanding))
         if not budget:
@@ -219,7 +220,7 @@ class OffererService:
             max_active_domains=self.cfg.max_domain_files,
             max_outstanding_urls=self.cfg.max_outstanding_job_urls,
             refill_interval_sec=self.cfg.scan_interval_sec, horizon_sec=self.cfg.job_planning_horizon_sec,
-            probe_urls=self.cfg.job_probe_urls, overload_penalty=self.cfg.job_overload_penalty,
+            probe_urls=self.cfg.job_probe_urls, previous_offers=previous_offers,
             method=self.cfg.job_allocation_method, solve_seconds=self.cfg.job_mip_time_limit_sec,
             target_qps=self.cfg.job_target_qps,
         )

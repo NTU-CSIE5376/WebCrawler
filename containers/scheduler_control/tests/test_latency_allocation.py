@@ -20,7 +20,7 @@ def solve(rows,pending=None,performance=None,**options):
 @pytest.mark.parametrize('method',['mip','greedy'])
 def test_valuable_domain_can_exceed_its_observed_capacity(method):
     plan,info=solve([candidate(1,10),candidate(2,1)],performance={1:stats(10),2:stats(1)},method=method)
-    assert plan[1]>info['targets']['1']  # Target is not an allocation constraint.
+    assert plan[1] > 6  # Allow a reserve above forecast completions.
     assert sum(plan.values())<=200
     if method=='mip':assert info['method']=='mip'
 
@@ -28,7 +28,7 @@ def test_valuable_domain_can_exceed_its_observed_capacity(method):
 def test_latency_reduces_slow_domain_work_without_making_it_a_hard_limit():
     plan,info=solve([candidate(1,1),candidate(2,1)],performance={1:stats(1),2:stats(10)},url_budget=1000)
     assert plan[1]>plan[2]
-    assert plan[2]>info['targets']['2']
+    assert plan[2] > 6
 
 
 def test_existing_backlog_is_penalized_without_infeasibility():
@@ -59,7 +59,7 @@ def test_existing_domains_can_refill_when_no_new_domain_slots_remain():
 def test_unknown_domains_get_bounded_exploratory_work():
     plan,info=solve([candidate(1,10)],url_budget=2048)
     assert info['targets']['1']==8
-    assert 8<plan[1]<512
+    assert plan[1] == 8
 
 
 def test_mip_is_at_least_as_good_as_marginal_greedy():
@@ -73,11 +73,11 @@ def test_receding_horizon_preserves_room_for_later_refills():
     rows = [candidate(1, 10), candidate(2, 6)]
     performance = {1: stats(2), 2: stats(10)}
     options = dict(url_budget=100, max_outstanding_urls=100)
-    one_step, _ = solve(rows, {1: 40}, performance, **options)
-    plan, info = solve(rows, {1: 40}, performance, horizon_sec=180, **options)
+    one_step, _ = solve(rows, {2: 50}, performance, **options)
+    plan, info = solve(rows, {2: 50}, performance, horizon_sec=180, **options)
 
     assert info["method"] == "mip"
-    assert one_step == {1: 60}
+    assert one_step == {1: 50}
     assert 0 < sum(plan.values()) < sum(one_step.values())
     assert info["planned_urls_by_step"][0] == sum(plan.values())
     assert sum(info["planned_urls_by_step"][1:]) > 0
@@ -134,8 +134,8 @@ def test_soft_qps_target_can_shift_work_to_a_domain_that_can_finish_it(method):
     plan, info = solve(candidates, performance=performance, url_budget=6, target_qps=0.1, method=method)
 
     assert control == {1: 6}
-    assert plan == {1: 1, 2: 5}
-    assert info["predicted_qps_by_step"] == [0.08]
+    assert plan == {2: 6}
+    assert info["predicted_qps_by_step"] == [0.1]
 
 
 @pytest.mark.parametrize("method", ["mip", "greedy"])
@@ -155,4 +155,20 @@ def test_observed_drain_corrects_rate_estimate_with_backlog():
     _, info = solve([candidate(1, 10)], {1: 600}, performance, target_qps=50)
 
     assert info["observed_completion_qps"] == {"1": 2}
-    assert info["predicted_qps_by_step"] == [4.0]
+    assert info["predicted_qps_by_step"] == [2.0]
+
+
+def test_move_penalty_prefers_a_steady_refill_after_an_observed_offer():
+    options = dict(performance={1: stats(10)}, url_budget=20, horizon_sec=180)
+    _, cold = solve([candidate(1, 10)], **options)
+    _, warm = solve([candidate(1, 10)], previous_offers=9, **options)
+
+    assert cold["planned_urls_by_step"][0] == 8
+    assert warm["planned_urls_by_step"][:2] == [9, 9]
+
+
+@pytest.mark.parametrize("method", ["mip", "greedy"])
+def test_offer_change_penalty_yields_to_hard_inventory_limit(method):
+    plan, _ = solve([candidate(1, 10)], {99: 8}, {1: stats(1)},
+                    max_outstanding_urls=10, previous_offers=50, method=method)
+    assert plan == {1: 2}
