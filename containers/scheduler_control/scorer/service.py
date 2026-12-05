@@ -80,6 +80,14 @@ class GoldenDiscoveryRankerConfig:
     #     shard switches that shard to "single_scan" for this many minutes (per
     #     worker), then hint is tried again. 0 = no fallback.
     unscored_fallback_minutes: int = 60
+    #   unscored_all_domains: in unscored_only mode, when the domain_score > 0 search
+    #     finds no candidates, also score never-scored rows of domain_score = 0 or
+    #     unregistered domains (oldest first_seen first). Rows stay NULL when inline
+    #     scoring at ingest did not score them (inline timeouts, or an ingestor without
+    #     inline scoring); without this they are never scored, sit last in the offerer's
+    #     url_score order, and keep the unscored partial index large.
+    #     False = domain_score > 0 only (the original scope).
+    unscored_all_domains: bool = False
     # Per SQL statement, local to the scoring transaction.
     statement_timeout_sec: int = 30
 
@@ -229,8 +237,55 @@ class GoldenDiscoveryRankerService:
             self._discover_lateral(cur, table, gates, gate_params, shard_id)
         candidates = [row[0] for row in cur.fetchall()]
         if not candidates:
+            if self.unscored_only and self.cfg.unscored_all_domains:
+                return self._claim_zero_tier(cur, table, gates, gate_params, shard_id)
             return []
         return self._claim(cur, table, gates, gate_params, shard_id, candidates)
+
+    def _claim_zero_tier(self, cur, table: str, gates: str, gate_params: list, shard_id: int) -> list:
+        """Second stage of unscored_only (unscored_all_domains): never-scored rows of domains
+        with domain_score = 0 or no domain_state row, oldest first_seen first.
+
+        Runs only after the domain_score > 0 search found nothing, so higher tiers keep
+        priority. The gates (unscored_only: url_score_updated_at IS NULL) match the
+        first_seen-keyed unscored partial index: one ordered pass over the shard's unscored
+        rows with a primary-key lookup in domain_state, no per-domain loop. It skips only
+        domain_score > 0 rows the first stage did not return (too young, or locked).
+        """
+        self._last_variant[shard_id] = "zero_tier"
+        zero = "COALESCE(d.domain_score, 0) <= 0"
+        cur.execute(
+            f"""
+            SELECT u.url
+            FROM {table} u
+            LEFT JOIN domain_state d ON d.domain_id = u.domain_id
+            WHERE {gates}
+              AND {zero}
+            ORDER BY u.first_seen ASC
+            LIMIT %s
+            """,
+            tuple(gate_params + [self.cfg.batch_size]),
+        )
+        candidates = [row[0] for row in cur.fetchall()]
+        if not candidates:
+            return []
+        cur.execute(
+            f"""
+            SELECT u.url, u.inlink_count_approx, u.inlink_count_external, u.anchor_text,
+                   u.discovery_source_type, u.discovered_from,
+                   u.url_score, u.url_score_updated_at IS NOT NULL
+            FROM {table} u
+            LEFT JOIN domain_state d ON d.domain_id = u.domain_id
+            WHERE {gates}
+              AND u.url = ANY(%s::text[])
+              AND {zero}
+            ORDER BY u.first_seen ASC
+            LIMIT %s
+            FOR UPDATE OF u SKIP LOCKED
+            """,
+            tuple(gate_params + [candidates, self.cfg.batch_size]),
+        )
+        return cur.fetchall()
 
     @property
     def unscored_only(self) -> bool:
@@ -247,6 +302,9 @@ class GoldenDiscoveryRankerService:
     def _note_timeout(self, shard_id: int) -> None:
         """A statement timeout on a hinted shard switches it to single_scan for a while."""
         if self._unscored_variant(shard_id) != "hint" or self.cfg.unscored_fallback_minutes <= 0:
+            return
+        if self._last_variant.get(shard_id) == "zero_tier":
+            # The hinted domain_score > 0 search finished; only the second stage timed out.
             return
         self._fallback_until[shard_id] = time.monotonic() + self.cfg.unscored_fallback_minutes * 60
         logger.warning(
@@ -419,7 +477,8 @@ class GoldenDiscoveryRankerService:
                 "score_writes": len(rows),
                 "score_unchanged": len(touch),
                 "duration_s": round(time.monotonic() - started, 3),
-                "query_variant": {"hint": "unscored_hint_v1", "single_scan": "unscored_single_scan_v1"}.get(
+                "query_variant": {"hint": "unscored_hint_v1", "single_scan": "unscored_single_scan_v1",
+                                  "zero_tier": "unscored_zero_tier_v1"}.get(
                     self._last_variant.get(shard_id, "lateral"), "bounded_claim_once_v2"),
                 "model": model,
             },
