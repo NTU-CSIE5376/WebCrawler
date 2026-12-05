@@ -124,3 +124,35 @@ def test_solver_time_limit_can_keep_a_feasible_incumbent(monkeypatch):
     assert plan == {1: 5}
     assert info["method"] == "mip"
     assert info["solver_status"] == 1
+
+
+@pytest.mark.parametrize("method", ["mip", "greedy"])
+def test_soft_qps_target_can_shift_work_to_a_domain_that_can_finish_it(method):
+    candidates = [candidate(1, 10), candidate(2, 1)]
+    performance = {2: stats(1)}
+    control, _ = solve(candidates, performance=performance, url_budget=6, method=method)
+    plan, info = solve(candidates, performance=performance, url_budget=6, target_qps=0.1, method=method)
+
+    assert control == {1: 6}
+    assert plan == {1: 1, 2: 5}
+    assert info["predicted_qps_by_step"] == [0.08]
+
+
+@pytest.mark.parametrize("method", ["mip", "greedy"])
+def test_soft_qps_target_allows_more_work_and_can_be_missed(method):
+    options = dict(performance={1: stats(1)}, target_qps=0.1, method=method)
+    above, info = solve([candidate(1, 10)], url_budget=20, **options)
+    below, short = solve([candidate(1, 10, available=2)], url_budget=20, **options)
+
+    assert above == {1: 20}
+    assert info["predicted_qps_by_step"][0] > info["target_qps"]
+    assert below == {1: 2}
+    assert short["predicted_qps_by_step"][0] < short["target_qps"]
+
+
+def test_observed_drain_corrects_rate_estimate_with_backlog():
+    performance = {1: {**stats(1, parallel=10), "observed_completion_qps": 2}}
+    _, info = solve([candidate(1, 10)], {1: 600}, performance, target_qps=50)
+
+    assert info["observed_completion_qps"] == {"1": 2}
+    assert info["predicted_qps_by_step"] == [4.0]

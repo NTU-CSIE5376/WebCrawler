@@ -27,8 +27,13 @@ For each domain `i` and step `t`.
 | `x_{i,t}` | Integer number of URLs to submit at the start of the step |
 | `q_{i,t}` | Queue immediately after offering `x_{i,t}` |
 
-With fewer than three valid completion samples, the forecast assumes zero
-drain and uses the eight-URL probe target. Feedback measures latency through
+The offerer estimates actual drain from successive unfinished-job inventories.
+It adds its own acknowledged submissions to the previous outstanding count
+and subtracts the latest count. A domain must have unfinished work at both
+readings. The offerer smooths successive drain estimates and weights measured
+drain at 75% when both it and the latency estimate are available. With neither
+source of feedback, the forecast assumes zero drain and uses the eight-URL
+probe target. Feedback measures latency through
 crawler output and checkpoint completion. Crawler policy settings and scores
 stay on their respective sides of the API.
 
@@ -37,10 +42,10 @@ q[i, 0]   = p[i] + x[i, 0]
 q[i, t+1] = max(0, q[i, t] - c[i]) + x[i, t+1]
 ```
 
-The MIP represents the recurrence with lower bounds on each queue variable.
-All queue constraints and costs favor the smallest feasible queue, so these
-bounds yield the same feasible allocations as the recurrence. Forecasts
-assume the observed service rates hold over the horizon. No forecast
+The MIP models queue balance explicitly. A completion can consume only
+available queued work and cannot exceed the estimated service rate. Forecasts
+assume the estimated service rates hold over the horizon. The planner scores
+each proposed schedule by replaying the work-conserving recurrence above. No forecast
 completion frees room in the immediate refill. Pending work outside the
 candidate set is held constant, and currently active domains retain their
 inventory slots over the forecast.
@@ -58,8 +63,14 @@ URLs. The offerer splits large claims into requests of at most
 ## Objective and fallback
 
 Maximize the discounted sum of admitted URL value minus queue overload, plus
-one exploration bonus per domain receiving work. Each future step is
-discounted by another factor of 0.85. The exploration bonus is proportional to
+one exploration bonus per domain receiving work. The objective also rewards forecast completions up to the cumulative soft
+QPS target at each step. By default the target is 50 completions per second,
+or 3,000 by the first 60-second step and 9,000 by the third. Existing queued work
+counts when it is forecast to complete. The schedule can fall short when supply
+or forecast capacity is limited and can exceed the target when URL value
+justifies it. Pending changes reflect API job completions, which include
+failed URLs and can also reflect job removal. The offerer logs modeled QPS and
+observed per-domain drain for comparison. Each future step is discounted by another factor of 0.85. The exploration bonus is proportional to
 the domain's URL value and the probe size and decreases as observations
 accumulate.
 
@@ -89,6 +100,7 @@ During migration, set `offerer.job_api_url` and first enable job input on the
 matching crawlers after draining existing work. An empty API URL selects the
 legacy file feed until the crawler retirement layer. Planner controls are
 `scan_interval_sec`, `job_planning_horizon_sec`, `job_probe_urls`,
-`job_overload_penalty`, `job_allocation_method`, and
+`job_overload_penalty`, `job_target_qps` (zero disables the QPS objective),
+`job_allocation_method`, and
 `job_mip_time_limit_sec`. Inventory controls are `job_url_budget`,
 `max_outstanding_job_urls`, and `max_domain_files`.

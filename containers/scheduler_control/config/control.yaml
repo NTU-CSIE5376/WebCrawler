@@ -25,6 +25,7 @@ offerer:
   max_outstanding_job_urls: 100000
   job_allocation_method: mip
   job_planning_horizon_sec: 180  # Forecast three refills at the default scan interval.
+  job_target_qps: 50  # Soft target for forecast completions per crawler. Set 0 to disable.
   job_probe_urls: 8
   job_overload_penalty: 0.2
   job_mip_time_limit_sec: 15

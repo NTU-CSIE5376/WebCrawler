@@ -144,3 +144,18 @@ def test_api_refill_dispatches_only_first_action_and_replans(tmp_path, caplog):
     assert plans[1][0] == 1
     assert [call.kwargs["per_domain_cap"] for call in selector.claim_domain_urls.call_args_list] == [3, 1]
     assert svc.job_client.submit.call_count == 2
+
+
+def test_completion_observation_counts_newly_offered_urls_and_requires_backlog(tmp_path):
+    svc, _ = service(tmp_path, 0)
+    svc._observe_job_completions({1944: 70, 42: 80}, now=100)
+    svc._offered_since_snapshot[1944] = 30
+
+    svc._observe_job_completions({1944: 80, 42: 0, 43: 1}, now=105)
+    assert svc._observed_completion_qps == {1944: 4}
+
+    svc._observe_job_completions({1944: 70}, now=110)
+    assert svc._observed_completion_qps == {1944: 3}
+
+    svc._observe_job_completions({1944: 60}, now=200)
+    assert svc._observed_completion_qps == {}
