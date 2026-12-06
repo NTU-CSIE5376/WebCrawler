@@ -477,7 +477,11 @@ class ManualBulkCrawlConsumer:
                 job.batch.save(index, **result)
                 admitted = self.admitted_at.get((job_id,index))
                 if admitted is not None and job.domain_id is not None:
-                    self.processing_feedback.completed(job.domain_id, monotonic()-admitted)
+                    status = result.get("status_code")
+                    self.processing_feedback.completed(
+                        job.domain_id, monotonic() - admitted,
+                        http_success=status is not None and 200 <= status < 300,
+                    )
                 # Saves run on the reactor thread; the heartbeat reports their total time.
                 self.saves += 1
                 self.save_seconds += monotonic() - started
