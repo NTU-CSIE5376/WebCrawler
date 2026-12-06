@@ -22,3 +22,16 @@ def test_feedback_storage_is_bounded():
         for _ in range(10):stats.completed(domain,1,now=domain)
     assert len(stats.domains)==2
     assert all(len(entry['samples'])<=3 for entry in stats.domains.values())
+
+
+def test_successful_response_rate_distinguishes_terminal_job_outcomes():
+    feedback = ProcessingFeedback()
+    for domain in (1, 2):
+        feedback.admitted(domain, 3, now=10)
+    for now in (11, 12, 13):
+        feedback.completed(1, 1, http_success=False, now=now)
+        feedback.completed(2, 1, http_success=now != 12, now=now)
+    domains = feedback.snapshot(now=14)["domains"]
+    assert domains["1"]["samples"] == 3
+    assert domains["1"]["successful_response_qps"] == 0
+    assert domains["2"]["successful_response_qps"] == .5
