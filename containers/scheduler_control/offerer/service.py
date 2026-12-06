@@ -97,6 +97,7 @@ class OffererService:
         self._next_shard_offset = 0
         self._job_inventory: tuple[float, dict[int, int]] | None = None
         self._offered_since_snapshot: dict[int, int] = {}
+        self._publication_delay_sec = 0.0
         self._observed_completion_qps: dict[int, float] = {}
         self.job_client = CrawlJobClient(cfg.job_api_url, cfg.offerer_id) if cfg.job_api_url else None
 
@@ -215,6 +216,7 @@ class OffererService:
         performance, queue_feedback = self.job_client.performance()
         for domain_id, rate in self._observed_completion_qps.items():
             performance[domain_id] = {**performance.get(domain_id, {}), "observed_completion_qps": rate}
+        planning_started = time.monotonic()
         plan, details = allocate_jobs(
             candidates, pending, performance, url_budget=self.cfg.job_url_budget,
             max_active_domains=self.cfg.max_domain_files,
@@ -223,6 +225,7 @@ class OffererService:
             probe_urls=self.cfg.job_probe_urls, previous_offers=previous_offers,
             method=self.cfg.job_allocation_method, solve_seconds=self.cfg.job_mip_time_limit_sec,
             target_qps=self.cfg.job_target_qps, queue_feedback=queue_feedback,
+            publication_delay_sec=self._publication_delay_sec,
         )
         logger.info("offer.job_plan",extra={"event":"offer.job_plan","plan":plan,"pending":pending,
                     "url_budget":budget,**details})
@@ -236,6 +239,12 @@ class OffererService:
                 self._offered_since_snapshot[c.domain_id] = len(urls)
                 picked+=len(urls)
                 self.stats.write(source="offerer",counters={"num_scheduled":len(urls)},domains={c.domain_id:{"num_scheduled":len(urls)}})
+        if picked:
+            publication_delay = time.monotonic() - planning_started
+            self._publication_delay_sec = (
+                (publication_delay + self._publication_delay_sec) / 2
+                if self._publication_delay_sec else publication_delay
+            )
         return {"action":"refill","queue_dir":self.cfg.job_api_url,"current_domains":len(pending),
                 "new_domains":sum(key not in pending for key in plan),"picked_urls":picked}
 

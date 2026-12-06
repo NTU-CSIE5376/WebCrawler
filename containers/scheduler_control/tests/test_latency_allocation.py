@@ -175,16 +175,20 @@ def test_offer_change_penalty_yields_to_hard_inventory_limit(method):
 
 
 @pytest.mark.parametrize("method", ["mip", "greedy"])
-def test_first_refill_accounts_for_work_waiting_on_shared_capacity(method):
-    rows = [candidate(1, 10)]
-    feedback = {1: {"observed_completion_qps": 1}}
-    queue = {"processing_saturated": True, "processing_blocked_urls": 45, "ready_urls": 10}
-    plan, info = solve(rows, performance=feedback, queue_feedback=queue, target_qps=50,
-                       horizon_sec=180, method=method)
+def test_shared_backlog_does_not_make_the_first_refill_infeasible(method):
+    rows = [candidate(1, 10), candidate(2, 9)]
+    feedback = {
+        1: {"successful_response_qps": .5, "queue": {"processing_blocked_urls": 200}},
+        2: {"successful_response_qps": 2},
+    }
+    queue = {"processing_saturated": True, "processing_blocked_urls": 200}
+    plan, info = solve(rows, pending={1: 200}, performance=feedback, queue_feedback=queue,
+                       target_qps=2, horizon_sec=180, publication_delay_sec=30, method=method)
 
-    assert info["first_refill_budget"] == 5
-    assert sum(plan.values()) <= 5
-    assert max(info["planned_urls_by_step"][1:]) > 5  # Future steps are replanned with fresh feedback.
+    assert plan[2] > 0
+    assert info["first_refill_budget"] == 200
+    assert info["predicted_qps_by_step"][0] >= 2
+    assert info["publication_delay_sec"] == 30
 
 
 @pytest.mark.parametrize("method", ["mip", "greedy"])
@@ -199,3 +203,33 @@ def test_site_blocking_shifts_work_without_reducing_crawler_budget(method):
     assert info["first_refill_budget"] == 20
     assert info["site_limited_domains"] == 1
     assert info["targets"]["1"] == 30
+
+
+@pytest.mark.parametrize("method", ["mip", "greedy"])
+def test_confirmed_zero_success_rate_overrides_acknowledged_job_drain(method):
+    rows = [candidate(1, 10), candidate(2, 9)]
+    performance = {
+        1: {**stats(0.005, parallel=64), "observed_completion_qps": 200,
+            "successful_response_qps": 0},
+        2: {"successful_response_qps": 2},
+    }
+    plan, info = solve(rows, performance=performance, url_budget=200, target_qps=2,
+                       horizon_sec=180, method=method)
+
+    assert info["successful_response_qps"]["1"] == 0
+    assert info["targets"]["1"] == 0
+    assert 1 not in plan
+    assert plan[2] >= 120
+
+
+def test_ready_and_site_blocked_inventory_have_different_shared_queue_costs():
+    from containers.scheduler_control.offerer.latency_allocation import _Domain, _Problem
+
+    def problem(ready):
+        return _Problem([_Domain(1, 1000, 1, 160, 30, 1000, ready)], 1, 200, 200, 1000, 1,
+                        120, 0, model_readiness=True, service_capacity=120)
+
+    ready = problem(160)
+    site_blocked = problem(0)
+    assert ready.evaluate([[120]]) < site_blocked.evaluate([[120]])
+    assert list(ready.forecast([[120]])) == list(site_blocked.forecast([[120]])) == [30]
