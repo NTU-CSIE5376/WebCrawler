@@ -35,6 +35,22 @@ gc:
   frontier_cap: 1000000
   yield_floor: 0.01
   sample_percent: 0.5
+  # Optional freeze rule (default on): freeze on the recent fetch success rate
+  # ok / (ok + fail) from domain_stats_daily over freeze_window_days, instead
+  # of yield_floor on (URLs ever fetched / all URLs), which freezes healthy
+  # domains with a large frontier. Freeze below freeze_success_floor, unfreeze
+  # at or above unfreeze_success_floor (keep the state in between, and when the
+  # window has fewer than freeze_min_attempts fetches); always unfreeze once
+  # pending <= frontier_cap. yield_floor is only used with the kill switch
+  # GC_FREEZE_BY_SUCCESS_RATE=false. GC_FREEZE_DRY_RUN=true logs gc.freeze /
+  # gc.unfreeze decisions without writing. Env overrides: GC_FREEZE_WINDOW_DAYS,
+  # GC_FREEZE_SUCCESS_FLOOR, GC_UNFREEZE_SUCCESS_FLOOR, GC_FREEZE_MIN_ATTEMPTS.
+  # freeze_by_success_rate: true
+  # freeze_window_days: 7
+  # freeze_success_floor: 0.5
+  # unfreeze_success_floor: 0.75
+  # freeze_min_attempts: 200
+  # freeze_dry_run: false
 
   # Eviction. should_crawl=TRUE means never scheduled (so never fetched); a
   # URL the offerer has had this many days to schedule and never did is dead
