@@ -172,3 +172,30 @@ def test_offer_change_penalty_yields_to_hard_inventory_limit(method):
     plan, _ = solve([candidate(1, 10)], {99: 8}, {1: stats(1)},
                     max_outstanding_urls=10, previous_offers=50, method=method)
     assert plan == {1: 2}
+
+
+@pytest.mark.parametrize("method", ["mip", "greedy"])
+def test_first_refill_accounts_for_work_waiting_on_shared_capacity(method):
+    rows = [candidate(1, 10)]
+    feedback = {1: {"observed_completion_qps": 1}}
+    queue = {"processing_saturated": True, "processing_blocked_urls": 45, "ready_urls": 10}
+    plan, info = solve(rows, performance=feedback, queue_feedback=queue, target_qps=50,
+                       horizon_sec=180, method=method)
+
+    assert info["first_refill_budget"] == 5
+    assert sum(plan.values()) <= 5
+    assert max(info["planned_urls_by_step"][1:]) > 5  # Future steps are replanned with fresh feedback.
+
+
+@pytest.mark.parametrize("method", ["mip", "greedy"])
+def test_site_blocking_shifts_work_without_reducing_crawler_budget(method):
+    rows = [candidate(1, 10), candidate(2, 9)]
+    rates = {1: stats(2), 2: stats(2)}
+    only_site_blocked = {**rates, 1: {**rates[1], "queue": {"site_blocked_urls": 35}}}
+    plan, info = solve(rows, {1: 35}, only_site_blocked, url_budget=20,
+                       queue_feedback={"site_blocked_urls": 35}, method=method)
+
+    assert plan == {2: 20}
+    assert info["first_refill_budget"] == 20
+    assert info["site_limited_domains"] == 1
+    assert info["targets"]["1"] == 30

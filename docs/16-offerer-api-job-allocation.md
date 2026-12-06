@@ -60,6 +60,25 @@ URLs. The offerer splits large claims into requests of at most
 `job_api_max_urls` each. Match this to the API's
 `manual_bulk_crawl.max_urls`, which defaults to 10,000.
 
+## Queue readiness feedback
+
+The performance endpoint also reports loaded ingest URLs by domain and for the
+crawler as a whole. Each queued URL belongs to one of four counts. Work may
+be ready, blocked by its site slot, blocked by the shared downloader or
+admission budget, or blocked by processing backpressure. These are snapshots
+of the current gates. A ready count is queued work for eligible slots, and
+does not imply that every URL can start simultaneously. API inventory still
+accounts for published jobs the crawler has yet to load.
+
+A domain whose queued work is entirely site-blocked gets a one-refill soft
+reserve instead of the usual two. Under shared pressure, the first planned
+refill is bounded by one interval of measured drain minus the ready and
+shared-blocked work already queued. When no measured rate is available, the
+previous refill's published count is the replacement estimate. The 50 QPS
+target is still soft. Later steps are forecasts and are solved again from
+fresh feedback before dispatch. Older crawler snapshots without queue
+feedback retain the original planning behavior.
+
 ## Objective and fallback
 
 Each step rewards admitted URL value and cumulative forecast completions up to

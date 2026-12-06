@@ -22,7 +22,7 @@ def service(tmp_path, outstanding):
     svc.job_client = Mock()
     svc.job_client.active_inventory.return_value = ({7}, outstanding)
     svc.job_client.inventory_by_domain.return_value = ({7:outstanding}, outstanding)
-    svc.job_client.performance.return_value = {}
+    svc.job_client.performance.return_value = ({}, {})
     svc.job_client.new_reference.side_effect = lambda domain: f"offerer/0/domain/{domain}/test-reference"
     selector.demand_candidates.return_value = [CandidateDomain(1944,0,1,available_urls=100)]
     return svc, selector
@@ -44,9 +44,9 @@ def test_offerer_explicitly_disables_api_url_validation():
 def test_api_refill_can_allocate_multiple_requests_to_one_domain(tmp_path, outstanding, request_sizes):
     svc, selector = service(tmp_path, outstanding)
     svc.cfg = replace(svc.cfg, max_outstanding_job_urls=100000, job_allocation_method="greedy")
-    svc.job_client.performance.return_value = {
+    svc.job_client.performance.return_value = ({
         1944: dict(service_latency_sec=1, observed_parallelism=10000, samples=60),
-    }
+    }, {})
     selector.demand_candidates.return_value = [CandidateDomain(1944, 0, 1, available_urls=50000)]
 
     budget = sum(request_sizes)
@@ -61,9 +61,9 @@ def test_api_refill_can_allocate_multiple_requests_to_one_domain(tmp_path, outst
 
 def test_offerer_submits_ingest_jobs_with_bounded_outstanding_work(tmp_path):
     svc, selector = service(tmp_path, 7)
-    svc.job_client.performance.return_value = {
+    svc.job_client.performance.return_value = ({
         1944: dict(service_latency_sec=1, observed_parallelism=1, samples=60),
-    }
+    }, {})
     result = svc._refill_once_if_needed()
     assert result["picked_urls"] == 3
     assert selector.claim_domain_urls.call_args.kwargs["per_domain_cap"] == 3
@@ -132,9 +132,9 @@ def test_api_refill_dispatches_only_first_action_and_replans(tmp_path, caplog):
     svc, selector = service(tmp_path, 0)
     svc.cfg = replace(svc.cfg, job_allocation_method="greedy")
     svc.job_client.inventory_by_domain.side_effect = [({1944: 7}, 7), ({1944: 9}, 9)]
-    svc.job_client.performance.return_value = {
+    svc.job_client.performance.return_value = ({
         1944: dict(service_latency_sec=1, observed_parallelism=1, samples=60),
-    }
+    }, {})
 
     with caplog.at_level("INFO", logger="offerer"):
         assert svc._refill_once_if_needed()["picked_urls"] == 3
@@ -162,3 +162,29 @@ def test_completion_observation_counts_newly_offered_urls_and_requires_backlog(t
 
     svc._observe_job_completions({1944: 60}, now=200)
     assert svc._observed_completion_qps == {}
+
+
+def test_job_client_reads_optional_queue_feedback():
+    client = CrawlJobClient("http://api:8080", 0)
+    client._request = Mock(side_effect=[
+        {"available": True, "domains": {"7": {"samples": 3}}},
+        {"available": True, "domains": {"7": {"queue": {"ready_urls": 10}}},
+         "queue": {"downloader_blocked_urls": 6}},
+        {"available": False, "domains": {}},
+    ])
+    assert client.performance() == ({7: {"samples": 3}}, {})
+    assert client.performance() == ({7: {"queue": {"ready_urls": 10}}}, {"downloader_blocked_urls": 6})
+    assert client.performance() == ({}, {})
+
+
+def test_shared_queue_feedback_can_defer_claims(tmp_path):
+    svc, selector = service(tmp_path, 7)
+    svc._offered_since_snapshot[1944] = 3
+    svc.job_client.performance.return_value = (
+        {1944: {"samples": 8, "service_latency_sec": 1, "observed_parallelism": 2}},
+        {"processing_saturated": True, "processing_blocked_urls": 3},
+    )
+
+    assert svc._refill_once_if_needed()["picked_urls"] == 0
+    selector.claim_domain_urls.assert_not_called()
+    svc.job_client.submit.assert_not_called()
