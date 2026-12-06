@@ -484,8 +484,13 @@ def test_performance_endpoint_uses_fresh_feedback_and_rejects_stale_samples(setu
     directory=service.pending_dir/'feedback';directory.mkdir(parents=True)
     path=directory/'crawler_00.json'
     payload=dict(version=1,generated_at=time.time(),domains={'1944':dict(samples=4,service_latency_sec=2,observed_parallelism=6)})
+    queue = dict(ready_urls=1, site_blocked_urls=2, downloader_blocked_urls=3, processing_blocked_urls=4)
+    payload['queue'] = queue
+    payload['domains']['1944']['queue'] = dict(queue, ready_urls=0)
     path.write_text(json.dumps(payload))
     result=client.get('/v1/crawlers/0/performance').json()
+    assert result['queue'] == queue
+    assert result['domains']['1944']['queue']['ready_urls'] == 0
     assert result['available'] and result['domains']['1944']['service_latency_sec']==2
     payload['generated_at']=time.time()-60;path.write_text(json.dumps(payload))
     assert client.get('/v1/crawlers/0/performance').json()['domains']=={}
