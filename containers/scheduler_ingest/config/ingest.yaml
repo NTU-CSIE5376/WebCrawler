@@ -67,7 +67,9 @@ golden_discovery_ranker_v1:
   # ..._INGEST_MGL_V2_ARTIFACT, ..._INGEST_RESCORE_EXISTING_ENABLED,
   # ..._INGEST_SCORE_CHANGE_MIN_DLOGIT. Shares ingest_inline_score_timeout_sec
   # and ingest_inline_score_batch_size with the v1 path.
-  # ingest_mgl_v2_enabled: true
-  # ingest_mgl_v2_artifact: "/app/artifacts/mgl_pself_v2.joblib"
-  # ingest_rescore_existing_enabled: true
-  # ingest_score_change_min_dlogit: 0.1
+  # Approved production values (MGL P_self v2 at write time since 2026-12-02).
+  # Roll back together with scheduler_control's mgl_live_enabled.
+  ingest_mgl_v2_enabled: true
+  ingest_mgl_v2_artifact: "/app/artifacts/mgl_pself_v2.joblib"
+  ingest_rescore_existing_enabled: true
+  ingest_score_change_min_dlogit: 0.1
