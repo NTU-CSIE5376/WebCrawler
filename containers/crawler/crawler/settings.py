@@ -121,6 +121,8 @@ ITEM_PIPELINES = {
     "crawler.pipelines.JsonPipeline": 500,
 }
 
+# Allow ingest downloads to overlap with a bounded window of unacknowledged output.
+IPC_JOB_INGEST_RELEASE_ON_DOWNLOAD = _env_bool("IPC_JOB_INGEST_RELEASE_ON_DOWNLOAD", False)
 RESULT_DIR_TEMPLATE = "/data/ipc/crawl_result/crawler_{id:02d}"
 # Transport location and resource limits belong to the crawler. Per-job output
 # destinations arrive in the queue payload, without reading API configuration.
