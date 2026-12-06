@@ -13,6 +13,7 @@ _MAX_STEPS = 24
 _QUEUE_COST = 1.25
 _OFFER_CHANGE_COST = 0.2
 _COMPLETION_VALUE = 1.0
+_READY_QUEUE_COST = 2.0
 
 
 def planning_steps(horizon_sec, refill_interval_sec):
@@ -32,6 +33,7 @@ class _Domain:
     pending: int
     completions: float
     target: float
+    ready: int = 0
 
     def penalty_start(self, step):
         baseline = max(0, self.pending - step * self.completions)
@@ -51,23 +53,67 @@ class _Problem:
     free_domains: int
     completion_target: float
     previous_offers: int
+    model_readiness: bool = False
+    service_capacity: float = math.inf
+    lead_fraction: float = 0.0
+    outside_ready: float = 0.0
 
     def budget(self, step):
         return self.first_refill_budget if step == 0 else self.refill_budget
 
-    def forecast(self, schedule):
-        queued = [domain.pending for domain in self.domains]
-        for actions in schedule:
+    def initial_queues(self):
+        total = [float(domain.pending) for domain in self.domains]
+        ready = [float(domain.ready) for domain in self.domains]
+        if self.lead_fraction:
+            _, served, ready = self.advance(total, ready, self.lead_fraction)
+            total = [count - done for count, done in zip(total, served)]
+        return total, ready
+
+    def advance(self, available, previously_ready, interval=1.0, dispatched=None):
+        site_budgets = [interval * domain.completions for domain in self.domains]
+        runnable = (
+            [min(count, ready + budget)
+             for count, ready, budget in zip(available, previously_ready, site_budgets)]
+            if self.model_readiness else available
+        )
+        possible = [min(count, budget) for count, budget in zip(runnable, site_budgets)]
+        fleet_budget = self.service_capacity * interval
+        if dispatched is not None:
+            if (len(dispatched) != len(possible)
+                    or any(done < -1e-6 or done > cap + 1e-6 for done, cap in zip(dispatched, possible))
+                    or sum(dispatched) > fleet_budget + 1e-6):
+                raise ValueError("infeasible forecast completions")
+            served = dispatched
+        else:
+            total = sum(possible)
+            served = ([count * fleet_budget / total for count in possible] if total > fleet_budget else possible)
+        return runnable, served, [max(0, ready - done) for ready, done in zip(runnable, served)]
+
+    def ready_baseline(self):
+        total, ready = self.initial_queues()
+        outside = max(0.0, self.outside_ready - self.completion_target * self.lead_fraction)
+        for _ in range(self.steps):
+            _, served, ready = self.advance(total, ready)
+            total = [count - done for count, done in zip(total, served)]
+            outside = max(0.0, outside - self.completion_target)
+            yield sum(served), max(self.completion_target - outside, sum(ready))
+
+    def forecast(self, schedule, service=None):
+        queued, ready = self.initial_queues()
+        for step, actions in enumerate(schedule):
             available = [before + amount for before, amount in zip(queued, actions)]
-            completed = [min(after, domain.completions) for domain, after in zip(self.domains, available)]
+            dispatched = service[step] if service is not None else None
+            _, completed, ready = self.advance(available, ready, dispatched=dispatched)
             yield sum(completed)
             queued = [after - done for after, done in zip(available, completed)]
 
-    def evaluate(self, schedule):
+    def evaluate(self, schedule, service=None):
         """Replay integer actions against the same queue model used by the MIP."""
         if len(schedule) != self.steps or any(len(actions) != len(self.domains) for actions in schedule):
             return None
-        queued = [domain.pending for domain in self.domains]
+        queued, ready = self.initial_queues()
+        baseline = list(self.ready_baseline())
+        completions = []
         remaining = [domain.frontier for domain in self.domains]
         seen = set()
         free_domains = self.free_domains
@@ -90,40 +136,52 @@ class _Problem:
                 objective += _DISCOUNT**step * (
                     domain.value * amount - _QUEUE_COST * domain.penalty(after, step)
                 )
-                queued[i] = max(0, after - domain.completions)
+                queued[i] = after
             if free_domains < 0:
                 return None
-        baseline = self.forecast([[0] * len(self.domains)] * self.steps)
-        cumulative = baseline_cumulative = 0.0
-        for step, (completed, unavoidable) in enumerate(zip(self.forecast(schedule), baseline)):
-            cumulative += completed
-            baseline_cumulative += unavoidable
-            target = (step + 1) * self.completion_target
-            gain = min(target, cumulative) - min(target, baseline_cumulative)
+            try:
+                _, served, ready = self.advance(queued, ready, dispatched=service[step] if service is not None else None)
+            except ValueError:
+                return None
+            queued = [after - done for after, done in zip(queued, served)]
+            completions.append(sum(served))
+            if self.model_readiness:
+                objective -= _DISCOUNT**step * _READY_QUEUE_COST * max(0, sum(ready) - baseline[step][1])
+        for step, (completed, (unavoidable, _)) in enumerate(zip(completions, baseline)):
+            target = self.completion_target
+            gain = min(target, completed) - min(target, unavoidable)
             objective += _DISCOUNT**step * _COMPLETION_VALUE * gain
         return objective
 
     def greedy(self):
         """Plan each step by marginal value, advancing the forecast queue between steps."""
-        queued = [domain.pending for domain in self.domains]
+        queued, ready = self.initial_queues()
+        baseline = list(self.ready_baseline())
         remaining = [domain.frontier for domain in self.domains]
         seen = set()
         free_domains = self.free_domains
         schedule = []
-        completed_before = 0.0
         previous_offers = self.previous_offers
         for step in range(self.steps):
             limit = min(self.budget(step), math.floor(self.candidate_queue_limit - sum(queued) + 1e-7))
             actions = [0] * len(self.domains)
             schedule.append(actions)
-            completions = sum(min(before, domain.completions) for before, domain in zip(queued, self.domains))
-            shortfall = max(0, (step + 1) * self.completion_target - completed_before - completions)
+            _, forecast, after_ready = self.advance(queued, ready)
+            completions = sum(forecast)
+            remaining_service = max(0.0, self.service_capacity - completions)
+            ready_room = max(0.0, baseline[step][1] - sum(after_ready))
+            shortfall = max(0, self.completion_target - completions)
             offered = 0
             boundaries = [domain.penalty_start(step) for domain in self.domains]
 
             def completion_gain(i, amount):
                 before = queued[i] + actions[i]
-                return min(amount, max(0, self.domains[i].completions - before))
+                return min(amount, remaining_service, max(0, self.domains[i].completions - before))
+
+            def ready_growth(i, amount):
+                before = queued[i] + actions[i]
+                room = max(0, ready[i] + self.domains[i].completions - before)
+                return max(0, min(amount, room) - completion_gain(i, amount)) if self.model_readiness else 0
 
             def next_offer(i):
                 domain = self.domains[i]
@@ -131,10 +189,15 @@ class _Problem:
                 gain = (
                     domain.value + _COMPLETION_VALUE * min(shortfall, completion_gain(i, 1))
                     - _QUEUE_COST * (domain.penalty(before + 1, step) - domain.penalty(before, step))
+                    - _READY_QUEUE_COST * max(0, ready_growth(i, 1) - ready_room)
                 )
                 whole = math.floor(boundaries[i] - before) if boundaries[i] > before else remaining[i]
                 if shortfall and completion_gain(i, 1):
                     whole = min(whole, math.floor(min(domain.completions - before, shortfall)))
+                if self.model_readiness and ready_growth(i, 1):
+                    whole = min(whole, math.floor(ready_room)) if ready_room else 1
+                if self.model_readiness and completion_gain(i, 1) and math.isfinite(remaining_service):
+                    whole = min(whole, math.floor(remaining_service))
                 return -gain, i, max(1, whole)
 
             eligible = {i for i, count in enumerate(remaining) if count}
@@ -156,22 +219,27 @@ class _Problem:
                     seen.add(i)
                 amount = min(block, limit, remaining[i])
                 previous_shortfall = shortfall
-                shortfall = max(0, shortfall - completion_gain(i, amount))
+                prior_service, prior_room = remaining_service, ready_room
+                gain = completion_gain(i, amount)
+                ready_room = max(0, ready_room - ready_growth(i, amount))
+                remaining_service = max(0, remaining_service - gain)
+                shortfall = max(0, shortfall - gain)
                 actions[i] += amount
                 offered += amount
                 remaining[i] -= amount
                 limit -= amount
                 if not remaining[i]:
                     eligible.remove(i)
-                if shortfall < 1 and shortfall != previous_shortfall:
-                    # A fractional or exhausted target changes every domain's marginal gain.
+                if ((shortfall < 1 and shortfall != previous_shortfall)
+                        or (ready_room < 1 and ready_room != prior_room)
+                        or (remaining_service < 1 and remaining_service != prior_service)):
+                    # Crossing a shared boundary changes every domain's marginal gain.
                     heap = [next_offer(index) for index in eligible]
                     heapq.heapify(heap)
                 elif remaining[i]:
                     heapq.heappush(heap, next_offer(i))
             available = [before + amount for before, amount in zip(queued, actions)]
-            done = [min(after, domain.completions) for domain, after in zip(self.domains, available)]
-            completed_before += sum(done)
+            _, done, ready = self.advance(available, ready)
             previous_offers = offered
             queued = [after - count for after, count in zip(available, done)]
         return schedule
@@ -189,6 +257,10 @@ class _Problem:
         inactive = {i: 4 * domain_steps + 2 * self.steps + offset
                     for offset, i in enumerate(i for i, domain in enumerate(self.domains) if not domain.pending)}
         size = 4 * domain_steps + 2 * self.steps + len(inactive)
+        if self.model_readiness:
+            runnable, release_case = np.arange(size, size + 2 * domain_steps).reshape(2, *shape)
+            ready_excess = np.arange(size + 2 * domain_steps, size + 2 * domain_steps + self.steps)
+            size += 2 * domain_steps + self.steps
         costs = np.zeros(size)
         upper = np.full(size, np.inf)
         integrality = np.zeros(size)
@@ -207,16 +279,11 @@ class _Problem:
             limits.append(limit)
 
         constrain(((index, 1) for index in activation), self.free_domains)
-        baseline = self.forecast([[0] * count] * self.steps)
-        baseline_cumulative = 0.0
-        for step, unavoidable in enumerate(baseline):
-            baseline_cumulative += unavoidable
-            target = (step + 1) * self.completion_target
-            lower_credit = min(target, baseline_cumulative)
-            upper[credited[step]] = target - lower_credit
+        start_queues, start_ready = self.initial_queues()
+        for step, (_, ready_limit) in enumerate(self.ready_baseline()):
+            upper[credited[step]] = self.completion_target
             costs[credited[step]] = -_DISCOUNT**step * _COMPLETION_VALUE
-            constrain([(credited[step], 1)] + [(d, -1) for d in served[:step + 1].ravel()],
-                      -lower_credit)
+            constrain([(credited[step], 1)] + [(d, -1) for d in served[step]], 0)
             costs[changes[step]] = _DISCOUNT**step * _OFFER_CHANGE_COST
             previous = self.previous_offers if step == 0 else 0
             difference = [(x, 1) for x in actions[step]]
@@ -227,6 +294,12 @@ class _Problem:
                           + [(changes[step], -1)], sign * previous)
             constrain(((x, 1) for x in actions[step]), self.budget(step))
             constrain(((q, 1) for q in queues[step]), self.candidate_queue_limit)
+            if math.isfinite(self.service_capacity):
+                constrain(((d, 1) for d in served[step]), self.service_capacity)
+            if self.model_readiness:
+                costs[ready_excess[step]] = _DISCOUNT**step * _READY_QUEUE_COST
+                constrain([(r, 1) for r in runnable[step]] + [(d, -1) for d in served[step]]
+                          + [(ready_excess[step], -1)], ready_limit)
         for i, domain in enumerate(self.domains):
             domain_actions = [(x, 1) for x in actions[:, i]]
             if i in inactive:
@@ -243,11 +316,42 @@ class _Problem:
                 upper[d] = domain.completions
                 constrain([(d, 1), (q, -1)], 0)
                 if step == 0:
-                    constrain([(q, 1), (x, -1)], domain.pending, minimum=domain.pending)
+                    constrain([(q, 1), (x, -1)], start_queues[i], minimum=start_queues[i])
                 else:
                     constrain([(q, 1), (x, -1), (queues[step - 1, i], -1),
                                (served[step - 1, i], 1)], 0, minimum=0)
                 constrain([(q, 1), (slack, -1)], domain.penalty_start(step))
+                if self.model_readiness:
+                    ready = runnable[step, i]
+                    case = release_case[step, i]
+                    # ready = min(total queue, prior ready + site opportunities).
+                    # The two lower bounds enforce a work-conserving site release.
+                    limit = min(self.candidate_queue_limit, start_queues[i] + min(
+                        domain.frontier, sum(self.budget(t) for t in range(step + 1)),
+                    ))
+                    gate = [(ready, 1)]
+                    opportunities = domain.completions
+                    if step:
+                        gate.extend([(runnable[step - 1, i], -1), (served[step - 1, i], 1)])
+                    else:
+                        opportunities += start_ready[i]
+                    constrain([(d, 1), (ready, -1)], 0)
+                    if domain.completions == 0:
+                        constrain(gate, opportunities, minimum=opportunities)
+                        upper[case] = 0
+                        continue
+                    integrality[case] = 1
+                    upper[case] = 1
+                    constrain([(ready, 1), (q, -1)], 0)
+                    constrain(gate, opportunities)
+                    constrain([(q, 1), (ready, -1), (case, limit)], limit)
+                    if step:
+                        gate_slack = min(self.candidate_queue_limit, start_ready[i] + step * domain.completions)
+                        gate_slack += domain.completions
+                    else:
+                        gate_slack = opportunities
+                    constrain([(column, -weight) for column, weight in gate]
+                              + [(case, -gate_slack)], -opportunities)
 
         matrix = coo_matrix((coefficients, (row_ids, col_ids)), shape=(len(limits), size)).tocsc()
         result = milp(c=costs, integrality=integrality, bounds=Bounds(np.zeros(size), upper),
@@ -258,13 +362,15 @@ class _Problem:
         amounts = result.x[actions]
         if not np.isfinite(amounts).all() or not np.allclose(amounts, np.rint(amounts), rtol=0, atol=1e-5):
             return None, result.status, "invalid_integer_actions"
-        return np.rint(amounts).astype(int).tolist(), result.status, None
+        schedule = np.rint(amounts).astype(int).tolist()
+        plan = (schedule, result.x[served].tolist()) if self.model_readiness else schedule
+        return plan, result.status, None
 
 
 def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_domains,
                   max_outstanding_urls=None, refill_interval_sec=60, horizon_sec=180,
                   probe_urls=8, method="mip", solve_seconds=15, target_qps=0, previous_offers=0,
-                  queue_feedback=None):
+                  queue_feedback=None, publication_delay_sec=0):
     """Forecast several refills and return only the action for the observed snapshot."""
     started = time.monotonic()
     if method not in ("mip", "greedy"):
@@ -289,6 +395,7 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_do
     domains = []
     site_limited_domains = 0
     measured_rates = {}
+    successful_rates = {}
     for row in rows:
         feedback = performance.get(row.domain_id, {})
         latency = feedback.get("service_latency_sec")
@@ -298,16 +405,24 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_do
                     for value in (latency, parallel, samples))
         modeled = parallel / latency if valid and samples >= 3 else None
         observed = feedback.get("observed_completion_qps")
-        if isinstance(observed, (int, float)) and math.isfinite(observed) and observed >= 0:
+        http_rate = feedback.get("successful_response_qps")
+        valid_http_rate = isinstance(http_rate, (int, float)) and math.isfinite(http_rate) and http_rate >= 0
+        if valid_http_rate:
+            rate = http_rate
+            successful_rates[str(row.domain_id)] = round(rate, 2)
+        elif feedback.get("successful_response_samples"):
+            rate = 0  # Too few outcome samples for a rate. Use the exploration reserve.
+        elif isinstance(observed, (int, float)) and math.isfinite(observed) and observed >= 0:
             measured_rates[str(row.domain_id)] = round(observed, 2)
             rate = observed
         else:
             rate = modeled or 0
         completions = min(1_000_000, refill_interval_sec * rate)
-        # Preserve value ordering while keeping any eligible URL worth starting
-        # when the offer rate was zero and the queue still has room.
+        # Keep an exploration incentive for unknown sites. A fresh zero-success
+        # observation earns neither discovery value nor an exploratory reserve.
+        zero_success = valid_http_rate and http_rate == 0
         normalized = row.allocation_value / scale
-        value = _OFFER_CHANGE_COST + (1 - _OFFER_CHANGE_COST) * normalized
+        value = 0 if zero_success else _OFFER_CHANGE_COST + (1 - _OFFER_CHANGE_COST) * normalized
         domain_queue = feedback.get("queue", {})
         site_limited = domain_queue.get("site_blocked_urls", 0) > 0 and not any(
             domain_queue.get(key, 0)
@@ -315,33 +430,40 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_do
         )
         site_limited_domains += site_limited
         reserve_steps = 1 if site_limited else _QUEUE_BUFFER_STEPS
+        target = 0 if zero_success else max(probe_urls, reserve_steps * completions)
         domains.append(_Domain(
             domain_id=row.domain_id,
             frontier=min(url_budget * steps, row.available_urls) if row.available_urls is not None else url_budget,
             value=value, pending=pending.get(row.domain_id, 0),
-            completions=completions, target=max(probe_urls, reserve_steps * completions),
+            completions=completions, target=target,
+            ready=min(pending.get(row.domain_id, 0), sum(
+                domain_queue.get(key, 0) for key in (
+                    "ready_urls", "downloader_blocked_urls", "processing_blocked_urls")
+            )),
         ))
 
     # Pending work outside this frontier snapshot occupies capacity throughout the forecast.
     outside = outstanding - sum(domain.pending for domain in domains)
     active = sum(count > 0 for count in pending.values())
     queue = queue_feedback or {}
-    shared_blocked = queue.get("downloader_blocked_urls", 0) + queue.get("processing_blocked_urls", 0)
-    first_budget = url_budget
-    if queue.get("processing_saturated") or shared_blocked:
-        observed = [stats["observed_completion_qps"] for stats in performance.values()
-                    if isinstance(stats.get("observed_completion_qps"), (int, float))
-                    and math.isfinite(stats["observed_completion_qps"])
-                    and stats["observed_completion_qps"] >= 0]
-        replacement = math.floor(sum(observed) * refill_interval_sec) if observed else previous_offers
-        if completion_target:
-            replacement = min(replacement, math.floor(completion_target))
-        waiting = shared_blocked + queue.get("ready_urls", 0)
-        first_budget = min(url_budget, max(0, replacement - waiting))
-    problem = _Problem(domains, steps, url_budget, first_budget, max_outstanding_urls - outside,
-                       max(0, max_active_domains - active), completion_target, previous_offers)
+    ready_total = sum(queue.get(key, 0) for key in (
+        "ready_urls", "downloader_blocked_urls", "processing_blocked_urls"))
+    # The observed fleet rate can raise the capacity forecast above the soft target.
+    real_rates = [stats["successful_response_qps"] for stats in performance.values()
+                  if isinstance(stats.get("successful_response_qps"), (int, float))
+                  and math.isfinite(stats["successful_response_qps"]) and stats["successful_response_qps"] >= 0]
+    service_capacity = max(completion_target, sum(real_rates) * refill_interval_sec)
+    problem = _Problem(
+        domains, steps, url_budget, min(url_budget, max_outstanding_urls - outstanding),
+        max_outstanding_urls - outside, max(0, max_active_domains - active),
+        completion_target, previous_offers, model_readiness=bool(queue),
+        service_capacity=service_capacity if queue and service_capacity else math.inf,
+        lead_fraction=max(0, publication_delay_sec) / refill_interval_sec if queue else 0,
+        outside_ready=min(outside, max(0, ready_total - sum(domain.ready for domain in domains))),
+    )
     schedule = problem.greedy()
     objective = problem.evaluate(schedule)
+    service = None
     used, status, reason = "greedy", None, None
     if method == "mip":
         try:
@@ -349,28 +471,31 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_do
         except ImportError:
             proposed, reason = None, "solver_unavailable"
         if proposed is not None:
-            score = problem.evaluate(proposed)
+            actions, completions = proposed if isinstance(proposed, tuple) else (proposed, None)
+            score = problem.evaluate(actions, completions)
             if score is None:
                 reason = "infeasible_incumbent"
             elif score < objective - 1e-7:
                 reason = "worse_than_greedy"
             else:
-                schedule, objective, used = proposed, score, "mip"
+                schedule, service, objective, used = actions, completions, score, "mip"
         if reason:
             log.warning("offer.job_mip_fallback", extra={
                 "event": "offer.job_mip_fallback", "solver_status": status, "reason": reason,
             })
 
     plan = {domain.domain_id: count for domain, count in zip(domains, schedule[0]) if count}
-    forecast = list(problem.forecast(schedule))
+    forecast = list(problem.forecast(schedule, service))
     return plan, dict(
         method=used, solver_status=status, fallback_reason=reason,
         elapsed_ms=round((time.monotonic() - started) * 1000, 3), objective=objective,
         targets={str(domain.domain_id): round(domain.target, 2) for domain in domains},
         allocated_urls=sum(plan.values()), planning_steps=steps,
         refill_interval_sec=refill_interval_sec, target_qps=target_qps,
-        observed_completion_qps=measured_rates, previous_offers=previous_offers,
-        crawler_queue=queue, first_refill_budget=first_budget, site_limited_domains=site_limited_domains,
+        observed_completion_qps=measured_rates, successful_response_qps=successful_rates,
+        previous_offers=previous_offers,
+        crawler_queue=queue, first_refill_budget=problem.first_refill_budget, site_limited_domains=site_limited_domains,
+        publication_delay_sec=round(publication_delay_sec, 2),
         predicted_qps_by_step=[round(done / refill_interval_sec, 2) for done in forecast],
         planned_urls_by_step=[sum(actions) for actions in schedule],
     )

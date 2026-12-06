@@ -177,7 +177,7 @@ def test_job_client_reads_optional_queue_feedback():
     assert client.performance() == ({}, {})
 
 
-def test_shared_queue_feedback_can_defer_claims(tmp_path):
+def test_shared_queue_feedback_preserves_hard_inventory_room(tmp_path):
     svc, selector = service(tmp_path, 7)
     svc._offered_since_snapshot[1944] = 3
     svc.job_client.performance.return_value = (
@@ -185,6 +185,7 @@ def test_shared_queue_feedback_can_defer_claims(tmp_path):
         {"processing_saturated": True, "processing_blocked_urls": 3},
     )
 
-    assert svc._refill_once_if_needed()["picked_urls"] == 0
-    selector.claim_domain_urls.assert_not_called()
-    svc.job_client.submit.assert_not_called()
+    assert svc._refill_once_if_needed()["picked_urls"] == 3
+    assert selector.claim_domain_urls.call_args.kwargs["per_domain_cap"] == 3
+    assert svc._publication_delay_sec > 0
+    svc.job_client.submit.assert_called_once()
