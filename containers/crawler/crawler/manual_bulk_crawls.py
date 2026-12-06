@@ -2,7 +2,7 @@
 import logging
 import math
 import re
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from itertools import islice
@@ -38,6 +38,7 @@ class _ActiveJob:
 class _DomainQueue:
     pending: deque[tuple[str, int]] = field(default_factory=deque)
     outstanding: int = 0
+    feedback_pending: Counter[int] = field(default_factory=Counter)
     latency: float = 1.0  # Bootstrap estimate until a response supplies download_latency.
     jitter: float = field(default_factory=random)  # Fixed [0, 1) seconds per downloader slot.
 
@@ -111,10 +112,50 @@ class ManualBulkCrawlConsumer:
             feedback = self.pending_dir / "feedback"
             feedback.mkdir(parents=True, exist_ok=True)
             write_json(feedback / f"crawler_{self.spider.crawler_id:02d}.json",
-                       self.processing_feedback.snapshot())
+                       self._performance_snapshot())
         except OSError:
             logger.exception("crawler.processing_feedback_error",
                              extra={"event": "crawler.processing_feedback_error"})
+
+    def _performance_snapshot(self):
+        snapshot = self.processing_feedback.snapshot()
+        engine = self.spider.crawler.engine
+        downloader = getattr(engine, "downloader", None)
+        scraper_slot = getattr(getattr(engine, "scraper", None), "slot", None)
+        processing_blocked = getattr(scraper_slot, "needs_backout", lambda: False)()
+        downloader_blocked = (len(self.inflight) >= self.concurrency
+                              or getattr(downloader, "needs_backout", lambda: False)())
+        queue = dict(ready_urls=0, site_blocked_urls=0,
+                     downloader_blocked_urls=0, processing_blocked_urls=0)
+        for slot_key, domain in self.domains.items():
+            if not domain.pending:
+                continue
+            limit, _ = self._domain_limits(slot_key, domain)
+            slot = getattr(downloader, "slots", {}).get(slot_key)
+            if (domain.outstanding >= limit or getattr(slot, "latercall", None)
+                    or slot is not None and len(getattr(slot, "transferring", ())) >= slot.concurrency):
+                reason = "site_blocked_urls"
+            elif processing_blocked:
+                reason = "processing_blocked_urls"
+            elif downloader_blocked:
+                reason = "downloader_blocked_urls"
+            else:
+                reason = "ready_urls"
+            queue[reason] += len(domain.pending)
+            for domain_id, count in domain.feedback_pending.items():
+                key = str(domain_id)
+                domains = snapshot["domains"]
+                if key not in domains and len(domains) >= self.processing_feedback.max_domains:
+                    continue
+                stats = domains.setdefault(key, {})
+                summary = stats.setdefault("queue", dict.fromkeys(queue, 0))
+                summary[reason] += count
+        snapshot["queue"] = {
+            **queue,
+            "downloader_saturated": downloader_blocked,
+            "processing_saturated": processing_blocked,
+        }
+        return snapshot
 
     def _domain_limits(self, slot_key, domain):
         settings = self.spider.crawler.settings
@@ -154,6 +195,12 @@ class ManualBulkCrawlConsumer:
             # Prefer the longest remaining service time. A capped slot yields to others.
             self.ready[slot_key] = remaining * seconds_per_url + domain.jitter
 
+    @staticmethod
+    def _remove_feedback_pending(domain, domain_id, count=1):
+        domain.feedback_pending[domain_id] -= count
+        if domain.feedback_pending[domain_id] == 0:
+            del domain.feedback_pending[domain_id]
+
     def _discard_pending(self, job_id, job):
         if not job.pending:
             return
@@ -162,6 +209,8 @@ class ManualBulkCrawlConsumer:
         for slot_key, domain in self.domains.items():
             pending = deque(entry for entry in domain.pending if entry[0] != job_id)
             if len(pending) != len(domain.pending):
+                if job.domain_id is not None:
+                    self._remove_feedback_pending(domain, job.domain_id, len(domain.pending) - len(pending))
                 domain.pending = pending
                 touched.add(slot_key)
         self._refresh_priorities(touched)
@@ -178,7 +227,7 @@ class ManualBulkCrawlConsumer:
             )
             for batch in islice(batches, self.max_active_jobs - len(self.jobs)):
                 job_id = batch.path.stem
-                match = re.fullmatch(r"offerer/\d+/domain/(\d+)(?:/[^/]+)?", batch.payload.get("client_reference") or "")
+                match = re.fullmatch(r"offerer/\d+/domain/(\d+)(?:/[^/]+(?:/\d+)?)?", batch.payload.get("client_reference") or "")
                 domain_id = int(match[1]) if match else None
                 self.jobs[job_id] = _ActiveJob(batch=batch, pending=set(batch.remaining), domain_id=domain_id)
                 for index in sorted(batch.remaining):
@@ -188,6 +237,8 @@ class ManualBulkCrawlConsumer:
                     if domain is None:
                         domain = self.domains[slot_key] = _DomainQueue()
                     domain.pending.append((job_id, index))
+                    if domain_id is not None:
+                        domain.feedback_pending[domain_id] += 1
                     touched.add(slot_key)
         except Exception:
             self.spider.logger.exception("manual_bulk_crawl.queue_failed")
@@ -213,6 +264,8 @@ class ManualBulkCrawlConsumer:
                     self.release_if_drained(job_id, job)
                     continue
                 domain.pending.popleft()
+                if job.domain_id is not None:
+                    self._remove_feedback_pending(domain, job.domain_id)
                 job.pending.remove(index)
                 domain.outstanding += 1
                 self.inflight_domains[job_id, index] = slot_key
