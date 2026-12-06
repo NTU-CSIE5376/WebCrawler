@@ -42,7 +42,7 @@ def test_heartbeat_reports_and_resets_counts(tmp_path, caplog, monkeypatch):
     )
     spider.manual_bulk_crawls = SimpleNamespace(inflight={}, saves=0, save_seconds=0.0,
                                                       pending_by_mode={"ingest": 0},
-                                                      outstanding_by_mode={"ingest": 0}, domains={})
+                                                      outstanding_by_mode={"ingest": 0}, processing_ingest=0, domains={})
     monkeypatch.setattr(spider, "_downloader_runtime",
                         lambda: {"slot_active": 0, "transferring": 0, "slot_queue": 0, "slots": 0})
     monkeypatch.setattr(spider, "_scraper_runtime",
@@ -60,3 +60,4 @@ def test_heartbeat_reports_and_resets_counts(tmp_path, caplog, monkeypatch):
         spider._emit_heartbeat()
     beats = [r for r in caplog.records if getattr(r, "event", None) == "spider.heartbeat"]
     assert [(b.items_written, b.items_ok) for b in beats] == [(3, 3), (0, 0)]
+    assert [b.ingest_awaiting_output for b in beats] == [0, 0]
