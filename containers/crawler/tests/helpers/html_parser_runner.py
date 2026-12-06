@@ -43,7 +43,7 @@ async def run(root):
     crawler.engine = Mock()
     crawler.engine.downloader.slots = {}
     spider.manual_bulk_crawls = Mock(pending_by_mode={"ingest": 0},
-                                      outstanding_by_mode={"ingest": 0}, domains={})
+                                      outstanding_by_mode={"ingest": 0}, processing_ingest=0, domains={})
     responses = []
     for index in range(12):
         url = f"https://example.com/page?b={index}&a=1"

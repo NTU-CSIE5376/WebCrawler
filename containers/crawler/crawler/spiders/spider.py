@@ -71,7 +71,11 @@ class HtmlSpider(scrapy.Spider):
 
     def _input_inventory(self):
         consumer = self.manual_bulk_crawls
-        pending = consumer.pending_by_mode["ingest"] + consumer.outstanding_by_mode["ingest"]
+        pending = (
+            consumer.pending_by_mode["ingest"]
+            + consumer.outstanding_by_mode["ingest"]
+            + consumer.processing_ingest
+        )
         active_domains = sum(bool(domain.ingest_pending or domain.ingest_outstanding)
                              for domain in consumer.domains.values())
         self._max_pending_requests = max(self._max_pending_requests, pending)
@@ -316,6 +320,7 @@ class HtmlSpider(scrapy.Spider):
                 "manual_active": manual_active,
                 "normal_active": len(getattr(downloader, "active", ()) or ()) - manual_active,
                 "manual_outstanding": len(consumer.inflight),
+                "ingest_awaiting_output": consumer.processing_ingest,
                 "dequeued_normal": stats.get_value("scheduler/dequeued/normal", 0),
                 "dequeued_manual": stats.get_value("scheduler/dequeued/manual", 0),
                 "manual_saves": consumer.saves,
