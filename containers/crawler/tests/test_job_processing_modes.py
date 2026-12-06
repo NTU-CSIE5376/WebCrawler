@@ -11,8 +11,8 @@ import pytest
 from libs.ipc.manual_bulk_crawl import prepare_job, job_status
 
 
-@pytest.mark.parametrize("mode", ["fetch", "ingest"])
-def test_real_job_processing_modes(tmp_path, mode):
+@pytest.mark.parametrize("mode,release", [("fetch", "false"), ("ingest", "false"), ("ingest", "true")])
+def test_real_job_processing_modes(tmp_path, mode, release):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(404 if self.path == "/missing" else 200)
@@ -45,7 +45,8 @@ def test_real_job_processing_modes(tmp_path, mode):
     try:
         result = subprocess.run([sys.executable, str(Path(__file__).parent / "helpers/job_ingest_runner.py"), str(tmp_path)],
                                 cwd=root / "containers/crawler",
-                                env={**os.environ, "PYTHONPATH": f"{root}:{root / 'containers/crawler'}"},
+                                env={**os.environ, "PYTHONPATH": f"{root}:{root / 'containers/crawler'}",
+                                     "IPC_JOB_INGEST_RELEASE_ON_DOWNLOAD": release},
                                 capture_output=True, text=True, timeout=25)
         assert result.returncode == 0, result.stdout + result.stderr
         observed = json.loads((tmp_path / "observation.json").read_text())

@@ -30,7 +30,8 @@ class JobSpider(HtmlSpider):
         self.timer.start(0.05, now=False)
 
     def check_done(self):
-        if self.manual_bulk_crawls.finished and not self.manual_bulk_crawls.jobs:
+        consumer = self.manual_bulk_crawls
+        if consumer.saves == self.expected_results and not consumer.jobs:
             self.crawler.engine.close_spider(self, reason="jobs_completed")
 
     def stop_watch(self):
@@ -56,6 +57,7 @@ def main():
     })
     process = CrawlerProcess(settings)
     crawler = process.create_crawler(JobSpider)
+    JobSpider.expected_results = len(json.loads((root / "pending/job.json").read_text())["urls"])
     process.crawl(crawler)
     process.start()
     (root / "observation.json").write_text(json.dumps({

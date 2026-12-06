@@ -62,6 +62,7 @@ class ManualBulkCrawlConsumer:
         settings = spider.crawler.settings
         self.pending_dir = Path(settings["MANUAL_BULK_CRAWL_QUEUE_DIR"])
         self.concurrency = settings.getint("CONCURRENT_REQUESTS", 64)
+        self.release_ingest_on_download = settings.getbool("IPC_JOB_INGEST_RELEASE_ON_DOWNLOAD", False)
         self.max_active_jobs = _int_setting(settings, "MANUAL_BULK_CRAWL_MAX_ACTIVE_JOBS", 64, 1)
         self.host_headroom = _int_setting(settings, "MANUAL_BULK_CRAWL_HOST_HEADROOM", 1, 0)
         self.jobs: dict[str, _ActiveJob] = {}
@@ -73,11 +74,11 @@ class ManualBulkCrawlConsumer:
         policy = settings.get("MANUAL_BULK_CRAWL_SCHEDULING_POLICY", "weighted")
         self.share = 50 if policy == "balanced" else settings.getint("MANUAL_BULK_CRAWL_SHARE_PERCENT", MANUAL_SHARE_PERCENT)
         self.reserve_sources = policy in ("weighted", "balanced")
-        self.inflight: set[tuple[str, int]] = set()
+        self.inflight: set[tuple[str, int]] = set()  # Until output is acknowledged.
         self.saves = 0
         self.save_seconds = 0.0
         self.domains: dict[str, _DomainQueue] = {}  # Keyed by resolved downloader slot.
-        self.inflight_domains: dict[tuple[str, int], str] = {}
+        self.inflight_domains: dict[tuple[str, int], str] = {}  # Requests holding admission credits.
         self.ready = pqdict(reverse=True)
         self.next_job_scan = 0.0
         self.finished = set()
@@ -133,6 +134,22 @@ class ManualBulkCrawlConsumer:
             logger.exception("crawler.processing_feedback_error",
                              extra={"event":"crawler.processing_feedback_error"})
 
+    @property
+    def processing_ingest(self) -> int:
+        return len(self.inflight) - len(self.inflight_domains)
+
+    def _work_limit_reached(self) -> bool:
+        limit = 2 * self.concurrency if self.release_ingest_on_download else self.concurrency
+        return len(self.inflight) >= limit
+
+    def _processing_limit_reached(self) -> bool:
+        # Reserve at most one additional download window for work awaiting output.
+        # Every admitted download may finish even if processing is already backed up.
+        return self.release_ingest_on_download and (
+            self.processing_ingest >= self.concurrency
+            or self._work_limit_reached()
+        )
+
     def _domain_limits(self, slot_key, domain):
         settings = self.spider.crawler.settings
         downloader = getattr(self.spider.crawler.engine, "downloader", None)
@@ -165,6 +182,8 @@ class ManualBulkCrawlConsumer:
         return total
 
     def _mode_available(self, domain, mode, limit):
+        if mode == "ingest" and self._processing_limit_reached():
+            return False
         if not self._queue(domain, mode) or domain.outstanding >= limit:
             return False
         other = "ingest" if mode == "fetch" else "fetch"
@@ -259,7 +278,8 @@ class ManualBulkCrawlConsumer:
             self.retry_after = {job_id: deadline for job_id, deadline in self.retry_after.items()
                                 if deadline > monotonic()}
             self._load_jobs()
-            while len(self.inflight) < self.concurrency and self.ready:
+            while (len(self.inflight_domains) < self.concurrency
+                   and not self._work_limit_reached() and self.ready):
                 slot_key, _ = self.ready.popitem()
                 domain = self.domains[slot_key]
                 mode = domain.ready_mode
@@ -304,8 +324,7 @@ class ManualBulkCrawlConsumer:
                 except Exception:
                     job.failed = True
                     job.inflight.discard(index)
-                    self.inflight.discard((job_id, index))
-                    self._release_domain(job_id, index)
+                    self._finish_admission(job_id, index)
                     self._discard_pending(job_id, job)
                     self.spider.logger.exception("manual_bulk_crawl.schedule_failed")
                     self.release_if_drained(job_id, job)
@@ -325,6 +344,7 @@ class ManualBulkCrawlConsumer:
 
     async def parse_ingest(self, response):
         """Reuse normal parsing; the item-saved signal acknowledges persistence."""
+        self._ingest_download_finished(response.meta)
         try:
             items = await self.spider.parse(response)
             for item in items:
@@ -363,15 +383,16 @@ class ManualBulkCrawlConsumer:
             return
         job.failed = True
         job.inflight.discard(index)
-        self.inflight.discard((job_id, index))
-        self._release_domain(job_id, index)
+        self._finish_admission(job_id, index)
         self._discard_pending(job_id, job)
         self.release_if_drained(job_id, job)
         self.refill()
 
     def fetch_failed(self, failure):
-        job = self.jobs.get(failure.request.meta["manual_bulk_crawl_job_id"])
+        meta = failure.request.meta
+        job = self.jobs.get(meta["manual_bulk_crawl_job_id"])
         if job is not None and job.batch.processing_mode == "ingest":
+            self._ingest_download_finished(meta)
             # HTTP/network failures produce the same failure records as ordinary
             # crawling and are acknowledged only after those records are written.
             try:
@@ -391,13 +412,33 @@ class ManualBulkCrawlConsumer:
         })
         if response is not None:
             return self.parse(response)
-        meta = failure.request.meta
         self.save(meta["manual_bulk_crawl_job_id"], meta["manual_bulk_crawl_index"],
                   final_url=failure.request.url, status_code=None, error=failure.type.__name__)
 
+    def _ingest_download_finished(self, meta):
+        if not self.release_ingest_on_download:
+            return
+        job_id = meta["manual_bulk_crawl_job_id"]
+        index = meta["manual_bulk_crawl_index"]
+        if (job_id, index) in self.inflight_domains:
+            self._release_domain(job_id, index, meta.get("download_latency"))
+            self._refresh_ready()
+            self.refill()
+
+    def _finish_admission(self, job_id, index, latency=None):
+        key = (job_id, index)
+        holds_credit = key in self.inflight_domains
+        processing_was_blocked = self._processing_limit_reached()
+        self.admitted_at.pop(key, None)
+        self.inflight.discard(key)
+        self._release_domain(job_id, index, latency)
+        if holds_credit or (processing_was_blocked and not self._processing_limit_reached()):
+            self._refresh_ready()
+
     def _release_domain(self, job_id, index, latency=None):
-        self.admitted_at.pop((job_id,index), None)
-        slot_key = self.inflight_domains.pop((job_id, index))
+        slot_key = self.inflight_domains.pop((job_id, index), None)
+        if slot_key is None:
+            return
         domain = self.domains[slot_key]
         domain.outstanding -= 1
         mode = self.jobs[job_id].batch.processing_mode
@@ -405,7 +446,6 @@ class ManualBulkCrawlConsumer:
         self.outstanding_by_mode[mode] -= 1
         if latency is not None and latency > 0:
             domain.latency = 0.8 * domain.latency + 0.2 * latency
-        self._refresh_ready()
 
     def save(self, job_id, index, *, download_latency=None, **result):
         job = self.jobs.get(job_id)
@@ -428,8 +468,7 @@ class ManualBulkCrawlConsumer:
             self.spider.logger.exception("manual_bulk_crawl.storage_failed")
         finally:
             job.inflight.discard(index)
-            self.inflight.discard((job_id, index))
-            self._release_domain(job_id, index, download_latency)
+            self._finish_admission(job_id, index, download_latency)
             if job.failed:
                 self._discard_pending(job_id, job)
             self.release_if_drained(job_id, job)

@@ -997,12 +997,14 @@ def test_ingest_job_holds_capacity_until_output_acknowledgement(queue):
         consumer.close()
 
 
-def test_ingest_output_failure_retries_only_unacknowledged_urls(queue):
+@pytest.mark.parametrize("release_on_download", [False, True])
+def test_ingest_output_failure_retries_only_unacknowledged_urls(queue, release_on_download):
     import asyncio
     from unittest.mock import AsyncMock
     enqueue, factory, root = queue
     path = enqueue("ingest", 2, processing_mode="ingest")
     consumer, requests = factory(concurrency=1)
+    consumer.release_ingest_on_download = release_on_download
     consumer.spider.parse = AsyncMock(side_effect=lambda r: [{"url": r.url, "content": "html"}])
     try:
         consumer.poll()
@@ -1021,12 +1023,14 @@ def test_ingest_output_failure_retries_only_unacknowledged_urls(queue):
         consumer.close()
 
 
-def test_ingest_parse_failure_leaves_job_retryable(queue):
+@pytest.mark.parametrize("release_on_download", [False, True])
+def test_ingest_parse_failure_leaves_job_retryable(queue, release_on_download):
     import asyncio
     from unittest.mock import AsyncMock
     enqueue, factory, _ = queue
     path = enqueue("ingest", 1, processing_mode="ingest")
     consumer, requests = factory(concurrency=1)
+    consumer.release_ingest_on_download = release_on_download
     consumer.spider.parse = AsyncMock(side_effect=ValueError("parser failed"))
     try:
         consumer.poll()
@@ -1040,11 +1044,13 @@ def test_ingest_parse_failure_leaves_job_retryable(queue):
         consumer.close()
 
 
-def test_ingest_network_failure_is_acknowledged_after_failure_record_is_saved(queue):
+@pytest.mark.parametrize("release_on_download", [False, True])
+def test_ingest_network_failure_is_acknowledged_after_failure_record_is_saved(queue, release_on_download):
     from twisted.python.failure import Failure
     enqueue, factory, root = queue
     enqueue("ingest", 1, processing_mode="ingest")
     consumer, requests = factory(concurrency=1)
+    consumer.release_ingest_on_download = release_on_download
     consumer.spider.errback = Mock(return_value=[{"content": None, "fail_reason": "TimeoutError"}])
     try:
         consumer.poll()
@@ -1056,6 +1062,46 @@ def test_ingest_network_failure_is_acknowledged_after_failure_record_is_saved(qu
         result = json.loads((root / "results/ingest/crawler_00/00000.json").read_text())
         assert result["error"] == "TimeoutError" and result["status_code"] is None
         assert not consumer.inflight
+    finally:
+        consumer.close()
+
+
+def test_ingest_refills_downloads_before_output_but_bounds_waiting_work(queue):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    enqueue, factory, root = queue
+    enqueue("ingest", 6, processing_mode="ingest")
+    consumer, requests = factory(concurrency=2)
+    consumer.release_ingest_on_download = True
+    consumer.spider.parse = AsyncMock(side_effect=lambda r: [{"url": r.url}])
+
+    def downloaded(position):
+        request = requests[position]
+        return asyncio.run(consumer.parse_ingest(HtmlResponse(request.url, request=request)))[0]
+
+    try:
+        consumer.poll()
+        assert len(requests) == 2
+        first = downloaded(0)
+        assert len(requests) == 3
+        assert consumer.processing_ingest == 1
+        assert not (root / "results/ingest/crawler_00/00000.json").exists()
+
+        second = downloaded(1)
+        third = downloaded(2)
+        assert len(requests) == 3
+        assert consumer.processing_ingest == 3
+        assert not consumer.inflight_domains
+
+        consumer.item_saved(first)
+        assert len(requests) == 3
+        consumer.item_saved(second)
+        assert len(requests) == 5
+        consumer.item_saved(third)
+        for position in range(3, 6):
+            consumer.item_saved(downloaded(position))
+        assert not consumer.inflight and not consumer.inflight_domains
     finally:
         consumer.close()
 
