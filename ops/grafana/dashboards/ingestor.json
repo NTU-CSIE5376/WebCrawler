@@ -9,52 +9,10 @@
   "panels": [
     {
       "type": "timeseries",
-      "title": "Ingest lag per worker (minutes)",
-      "description": "now - bucket_time from /data/ipc/progress/ingestor/NN.json. Steady state ~ 20m (downstream waits 20m). Climbing line = worker falling behind.",
-      "datasource": {"type": "loki", "uid": "loki"},
-      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 0},
-      "id": 22,
-      "options": {
-        "legend": {"displayMode": "table", "placement": "right", "showLegend": true, "calcs": ["lastNotNull", "max"]},
-        "tooltip": {"mode": "multi", "sort": "desc"}
-      },
-      "fieldConfig": {
-        "defaults": {
-          "color": {"mode": "palette-classic"},
-          "custom": {
-            "drawStyle": "line",
-            "lineInterpolation": "linear",
-            "lineWidth": 1,
-            "fillOpacity": 0,
-            "showPoints": "never",
-            "spanNulls": true
-          },
-          "unit": "m",
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {"color": "green", "value": null},
-              {"color": "orange", "value": 30},
-              {"color": "red", "value": 60}
-            ]
-          }
-        }
-      },
-      "targets": [
-        {
-          "datasource": {"type": "loki", "uid": "loki"},
-          "expr": "avg by (worker_id) (avg_over_time({service=\"ingestor_lag\"} | json | unwrap lag_minutes [1m]))",
-          "legendFormat": "ingestor_{{worker_id}}",
-          "refId": "A"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
       "title": "Batch errors per worker (per 5m)",
       "description": "Count of ingest.batch_error events per worker per 5m. 0 in steady state. Spikes here = DB writes failing for that worker; cross-reference the live error tail.",
       "datasource": {"type": "loki", "uid": "loki"},
-      "gridPos": {"h": 12, "w": 12, "x": 0, "y": 10},
+      "gridPos": {"h": 12, "w": 12, "x": 0, "y": 0},
       "id": 23,
       "options": {
         "legend": {"displayMode": "table", "placement": "right", "showLegend": true, "calcs": ["sum", "max"]},
@@ -88,7 +46,7 @@
       "title": "Batch errors by raw kind (time range)",
       "description": "ingest.batch_error grouped by the raw error string with numbers normalized to N. Reads the actual error verbatim, no hand-coded categories. Counts are over the dashboard time range, sorted by count desc.",
       "datasource": {"type": "loki", "uid": "loki"},
-      "gridPos": {"h": 12, "w": 12, "x": 12, "y": 10},
+      "gridPos": {"h": 12, "w": 12, "x": 12, "y": 0},
       "id": 24,
       "options": {
         "showHeader": true,
@@ -156,14 +114,14 @@
       "title": "Pipeline: crawler -> router -> ingestor (last 24h, hourly)",
       "collapsed": true,
       "id": 200,
-      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 22},
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 12},
       "panels": [
         {
           "type": "timeseries",
           "title": "Results per hour: crawler -> router -> ingestor -> extractor",
           "description": "Crawl results per hour at each stage. crawler = results written to crawl_result (spider.heartbeat items_written); router = crawl records routed; ingestor = crawl results written to crawlerdb; extractor = crawl results feature-extracted. Healthy: the four lines track each other. The first line that drops below the one before it is the stage that is stuck. crawler / router / extractor need the log fields added in this PR, so they are empty for data logged before it was deployed.",
           "datasource": {"type": "loki", "uid": "loki"},
-          "gridPos": {"h": 9, "w": 24, "x": 0, "y": 23},
+          "gridPos": {"h": 9, "w": 24, "x": 0, "y": 13},
           "id": 201,
           "timeFrom": "24h",
           "interval": "1h",
@@ -241,7 +199,7 @@
           "title": "Folders done per hour",
           "description": "10-minute folders finished per stage. Healthy is ~96 per hour (16 workers x 6). Below that for hours means the stage is falling behind.",
           "datasource": {"type": "loki", "uid": "loki"},
-          "gridPos": {"h": 9, "w": 12, "x": 0, "y": 32},
+          "gridPos": {"h": 9, "w": 12, "x": 0, "y": 22},
           "id": 202,
           "timeFrom": "24h",
           "interval": "1h",
@@ -302,7 +260,7 @@
           "title": "Max lag per stage (minutes)",
           "description": "Folder finish time minus the folder's own time. Healthy is ~20-35 min. crawl_result is deleted after ~8 h, so lag near 480 means folders are deleted before they are processed (data loss).",
           "datasource": {"type": "loki", "uid": "loki"},
-          "gridPos": {"h": 9, "w": 12, "x": 12, "y": 32},
+          "gridPos": {"h": 9, "w": 12, "x": 12, "y": 22},
           "id": 203,
           "timeFrom": "24h",
           "interval": "1h",
@@ -367,7 +325,7 @@
           "title": "Router max lag per worker (minutes)",
           "description": "Lag of each router worker. One worker climbing while the rest stay flat means a slow or hot crawler_NN folder; all climbing means the router as a whole is too slow.",
           "datasource": {"type": "loki", "uid": "loki"},
-          "gridPos": {"h": 9, "w": 12, "x": 0, "y": 41},
+          "gridPos": {"h": 9, "w": 12, "x": 0, "y": 31},
           "id": 204,
           "timeFrom": "24h",
           "interval": "1h",
@@ -418,7 +376,7 @@
           "title": "Ingestor max lag per worker (minutes)",
           "description": "Lag of each ingestor worker. One worker climbing usually means a hot shard (e.g. wikipedia.org on ingestor 0, facebook.com on ingestor 12).",
           "datasource": {"type": "loki", "uid": "loki"},
-          "gridPos": {"h": 9, "w": 12, "x": 12, "y": 41},
+          "gridPos": {"h": 9, "w": 12, "x": 12, "y": 31},
           "id": 205,
           "timeFrom": "24h",
           "interval": "1h",
@@ -469,7 +427,7 @@
           "title": "Avg folder duration per stage (s)",
           "description": "folder_start -> folder_done. Above 600 s a worker cannot keep up with one folder every 10 minutes. Needs the duration_s field added in this PR.",
           "datasource": {"type": "loki", "uid": "loki"},
-          "gridPos": {"h": 9, "w": 12, "x": 0, "y": 50},
+          "gridPos": {"h": 9, "w": 12, "x": 0, "y": 40},
           "id": 206,
           "timeFrom": "24h",
           "interval": "1h",
@@ -534,7 +492,7 @@
           "title": "Crawler results written per worker (per hour)",
           "description": "items_written per crawler worker. A worker far below the others is starved of URLs, or its spider is stuck. Its router worker then has nothing to do.",
           "datasource": {"type": "loki", "uid": "loki"},
-          "gridPos": {"h": 9, "w": 12, "x": 12, "y": 50},
+          "gridPos": {"h": 9, "w": 12, "x": 12, "y": 40},
           "id": 207,
           "timeFrom": "24h",
           "interval": "1h",
@@ -576,7 +534,7 @@
           "title": "Errors per hour (router / ingestor / extractor)",
           "description": "ERROR log lines per service. Check the Batch errors panels above or the service logs when this spikes.",
           "datasource": {"type": "loki", "uid": "loki"},
-          "gridPos": {"h": 7, "w": 24, "x": 0, "y": 59},
+          "gridPos": {"h": 7, "w": 24, "x": 0, "y": 49},
           "id": 208,
           "timeFrom": "24h",
           "interval": "1h",
@@ -623,6 +581,647 @@
           ]
         }
       ]
+    },
+    {
+      "type": "row",
+      "title": "Inline scoring — MGL v2 (ingestor)",
+      "description": "Write-time scoring with MGL P_self v2 (ingest_mgl_v2_enabled). Each ingestor worker logs ingest_mgl_v2_stats about every 60 s with counters since its previous line. New links left unscored (timeout or inference error) keep url_score_updated_at NULL for the background rescorer. ingest_inline_timeout is emitted only by the legacy v1 inline model.",
+      "collapsed": false,
+      "id": 209,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 13
+      },
+      "panels": []
+    },
+    {
+      "type": "stat",
+      "title": "MGL inline stats lines (10m)",
+      "description": "ingest_mgl_v2_stats lines in the last 10 min. 0 = no ingestor is scoring with MGL v2.",
+      "interval": "1m",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "NOT RUNNING",
+                  "color": "red"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} [10m])) or vector(0)",
+          "legendFormat": "MGL inline stats lines (10m)",
+          "refId": "A"
+        }
+      ],
+      "id": 210,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 0,
+        "y": 14
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "New links MGL-scored / s (30m)",
+      "description": "new_scored, 30-minute rate, all ingestor workers.",
+      "interval": "1m",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(rate({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap new_scored | __error__=\"\" [30m]))",
+          "legendFormat": "New links MGL-scored / s (30m)",
+          "refId": "A"
+        }
+      ],
+      "id": 211,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 6,
+        "y": 14
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "New-link coverage (1h)",
+      "description": "new_scored / new_links over the last hour. 100% = every new natural link got an MGL score at write time.",
+      "interval": "1m",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.95
+              },
+              {
+                "color": "green",
+                "value": 0.995
+              }
+            ]
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(sum_over_time({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap new_scored | __error__=\"\" [1h])) / sum(sum_over_time({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap new_links | __error__=\"\" [1h]))",
+          "legendFormat": "New-link coverage (1h)",
+          "refId": "A"
+        }
+      ],
+      "id": 212,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 12,
+        "y": 14
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "v1 inline loads (6h)",
+      "description": "ingest_inline_loaded = an ingestor started with the legacy v1 inline model instead of MGL v2. Should be 0.",
+      "interval": "1m",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_inline_loaded\"} [6h])) or vector(0)",
+          "legendFormat": "v1 inline loads (6h)",
+          "refId": "A"
+        }
+      ],
+      "id": 213,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 18,
+        "y": 14
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "New links: discovered / MGL-scored / left unscored (per s)",
+      "description": "new_links and new_scored from ingest_mgl_v2_stats; unscored = new_links - new_scored.",
+      "interval": "5m",
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(rate({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap new_links | __error__=\"\" [5m]))",
+          "legendFormat": "new_links",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(rate({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap new_scored | __error__=\"\" [5m]))",
+          "legendFormat": "new_scored",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(rate({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap new_links | __error__=\"\" [5m])) - sum(rate({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap new_scored | __error__=\"\" [5m]))",
+          "legendFormat": "left unscored",
+          "refId": "C"
+        }
+      ],
+      "id": 214,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 19
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Rescore of existing links (per s)",
+      "description": "ingest_rescore_existing: triggered = existing rows whose inlink bucket or parent changed; written = score moved by >= score_change_min_dlogit; unchanged = scored, not written; skipped_error = not scored due to an inference error.",
+      "interval": "5m",
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(rate({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap rescore_triggered | __error__=\"\" [5m]))",
+          "legendFormat": "triggered",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(rate({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap rescore_written | __error__=\"\" [5m]))",
+          "legendFormat": "written",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(rate({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap rescore_unchanged | __error__=\"\" [5m]))",
+          "legendFormat": "unchanged",
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(rate({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap rescore_skipped_error | __error__=\"\" [5m]))",
+          "legendFormat": "skipped_error",
+          "refId": "D"
+        }
+      ],
+      "id": 215,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 19
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "MGL new_scored per worker (per s)",
+      "description": "Inline MGL scoring throughput by ingestor worker.",
+      "interval": "5m",
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 15,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (worker_id) (rate({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap new_scored | __error__=\"\" [5m]))",
+          "legendFormat": "ingestor_{{worker_id}}",
+          "refId": "A"
+        }
+      ],
+      "id": 216,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 28
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Timeouts & inference errors (per 5m)",
+      "description": "timeout_batches = shard batches not fully scored before inline_score_timeout_sec; errors = ingest_mgl_v2_error lines; error_unscored = new links left unscored by those errors.",
+      "interval": "5m",
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 60,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(sum_over_time({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_stats\"} | json | unwrap timeout_batches | __error__=\"\" [5m])) or vector(0)",
+          "legendFormat": "timeout_batches",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_error\"} [5m])) or vector(0)",
+          "legendFormat": "errors",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(sum_over_time({service=\"ingestor\", event=\"golden_discovery_ranker_v1.ingest_mgl_v2_error\"} | json | unwrap new_unscored | __error__=\"\" [5m])) or vector(0)",
+          "legendFormat": "error_unscored",
+          "refId": "C"
+        }
+      ],
+      "id": 217,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 28
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "table",
+      "title": "Inline model loads per container (last 7 days)",
+      "description": "Startup events of the ingestor workers: ingest_mgl_v2.enabled (MGL v2), ingest_inline_loaded (legacy v1), ingest_inline.disabled. Empty when no ingestor restarted in 7 days.",
+      "options": {
+        "showHeader": true
+      },
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {
+            "mode": "columns"
+          }
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value": "events (7d)"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (container_name, event, model_name) (count_over_time({service=\"ingestor\", event=~\"golden_discovery_ranker_v1\\\\.(ingest_mgl_v2\\\\.enabled|ingest_inline_loaded|ingest_inline\\\\.disabled)\"} | json [7d]))",
+          "legendFormat": "",
+          "refId": "A",
+          "queryType": "instant",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "id": 218,
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 37
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
     }
   ],
   "refresh": "30s",
@@ -634,6 +1233,6 @@
   "timezone": "",
   "title": "Ingestor — Live (Loki)",
   "uid": "ingestor-live",
-  "version": 3,
+  "version": 4,
   "weekStart": ""
 }

@@ -186,6 +186,700 @@
         }
       ],
       "type": "table"
+    },
+    {
+      "type": "row",
+      "title": "Rescorer performance & model (score_batch)",
+      "description": "Background rescorer in scheduler_control. Loki service/event names keep the legacy golden_discovery_ranker_v1 prefix for every model; each score_batch line carries model (mgl / legacy), score_writes, score_unchanged, duration_s.",
+      "collapsed": false,
+      "id": 6,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 30
+      },
+      "panels": []
+    },
+    {
+      "type": "stat",
+      "title": "Rescored URLs (24h)",
+      "description": "Sum of score_batch scored_urls over the last 24 h.",
+      "interval": "1m",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(sum_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} | json | unwrap scored_urls [24h]))",
+          "legendFormat": "Rescored URLs (24h)",
+          "refId": "A"
+        }
+      ],
+      "id": 7,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 0,
+        "y": 31
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Worker busy (30m avg)",
+      "description": "score_batch seconds per wall-clock second, averaged over workers that logged a batch in the last 30 min. ~1 = saturated, low = idle or starved.",
+      "interval": "1m",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 0.3
+              }
+            ]
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(rate({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} | json | unwrap duration_s [30m])) / count(count by (worker_id) (count_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} [30m])))",
+          "legendFormat": "Worker busy (30m avg)",
+          "refId": "A"
+        }
+      ],
+      "id": 8,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 6,
+        "y": 31
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Empty run_once share (1h)",
+      "description": "Share of run_once cycles that scored nothing. High = the rescore gate left nothing to do (e.g. unscored_only with inline scoring keeping up).",
+      "interval": "1m",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.run_once\"} | json | scored_urls=\"0\" [1h])) / sum(count_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.run_once\"} [1h]))",
+          "legendFormat": "Empty run_once share (1h)",
+          "refId": "A"
+        }
+      ],
+      "id": 9,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 12,
+        "y": 31
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Statement timeouts (24h)",
+      "description": "golden_discovery_ranker_v1.statement_timeout lines in 24 h (statement_timeout_sec, 30 s by default).",
+      "interval": "1m",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 500
+              },
+              {
+                "color": "red",
+                "value": 2000
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.statement_timeout\"} [24h])) or vector(0)",
+          "legendFormat": "Statement timeouts (24h)",
+          "refId": "A"
+        }
+      ],
+      "id": 10,
+      "gridPos": {
+        "h": 5,
+        "w": 6,
+        "x": 18,
+        "y": 31
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Rescored rows / s by model",
+      "description": "score_batch scored_urls by the model field (mgl or legacy).",
+      "interval": "5m",
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 15,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (model) (rate({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} | json | unwrap scored_urls [5m]))",
+          "legendFormat": "{{model}}",
+          "refId": "A"
+        }
+      ],
+      "id": 11,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 36
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Writes vs unchanged (per s)",
+      "description": "score_writes = rows whose score changed and was written; score_unchanged = only url_score_updated_at advanced (|Δlogit| < score_change_min_dlogit).",
+      "interval": "5m",
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 15,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(rate({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} | json | unwrap score_writes [5m]))",
+          "legendFormat": "writes",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(rate({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} | json | unwrap score_unchanged [5m]))",
+          "legendFormat": "unchanged",
+          "refId": "B"
+        }
+      ],
+      "id": 12,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 36
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Batch duration (s)",
+      "description": "Per-batch wall time (claim + score + UPDATE). p95 near statement_timeout_sec means timeouts.",
+      "interval": "5m",
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "quantile_over_time(0.5, {service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} | json | unwrap duration_s [5m]) by (service)",
+          "legendFormat": "p50",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "quantile_over_time(0.95, {service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} | json | unwrap duration_s [5m]) by (service)",
+          "legendFormat": "p95",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "max_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} | json | unwrap duration_s [5m]) by (service)",
+          "legendFormat": "max",
+          "refId": "C"
+        }
+      ],
+      "id": 13,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 45
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Cost per 1k URLs (s) & batch fill",
+      "description": "Left: batch seconds per 1000 URLs scored. Right: average scored_urls per batch (batch_size = full batch; low = shards running dry).",
+      "interval": "5m",
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": true
+          },
+          "unit": "s"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "URLs per batch"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "1000 * sum(sum_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} | json | unwrap duration_s [5m])) / sum(sum_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} | json | unwrap scored_urls [5m]))",
+          "legendFormat": "s per 1k URLs",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(sum_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} | json | unwrap scored_urls [5m])) / sum(count_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.score_batch\"} [5m]))",
+          "legendFormat": "URLs per batch",
+          "refId": "B"
+        }
+      ],
+      "id": 14,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 45
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Statement timeouts & errors (per 5m)",
+      "description": "statement_timeout = a claim/score statement hit statement_timeout_sec (batch rolled back, next shard); error = exceptions in run_once.",
+      "interval": "5m",
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 60,
+            "showPoints": "never",
+            "spanNulls": true,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.statement_timeout\"} [5m])) or vector(0)",
+          "legendFormat": "statement_timeout",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum(count_over_time({service=\"golden_discovery_ranker_v1\", event=\"golden_discovery_ranker_v1.error\"} [5m])) or vector(0)",
+          "legendFormat": "error",
+          "refId": "B"
+        }
+      ],
+      "id": 15,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 54
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
+    },
+    {
+      "type": "table",
+      "title": "Model loads & rescore gate (last 7 days)",
+      "description": "Startup events of the rescorer workers: which artifact each loaded and the rescore gate (mode before / ttl / unscored_only). Empty when no worker restarted in 7 days.",
+      "options": {
+        "showHeader": true
+      },
+      "transformations": [
+        {
+          "id": "labelsToFields",
+          "options": {
+            "mode": "columns"
+          }
+        },
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "Value": "events (7d)"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (event, model_name, feature_version, mode, rescore_ttl_days, rescore_before) (count_over_time({service=\"golden_discovery_ranker_v1\", event=~\"golden_discovery_ranker_v1\\\\.(loaded|mgl_live\\\\.enabled|mgl_live\\\\.disabled|legacy_scorer\\\\.disabled|rescore_gate)\"} | json [7d]))",
+          "legendFormat": "",
+          "refId": "A",
+          "queryType": "instant",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "id": 16,
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 54
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      }
     }
   ],
   "refresh": "30s",
@@ -217,6 +911,6 @@
   "timezone": "",
   "title": "Scorer (Loki)",
   "uid": "scorer",
-  "version": 1,
+  "version": 2,
   "weekStart": ""
 }
