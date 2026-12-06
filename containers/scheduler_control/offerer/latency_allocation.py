@@ -46,10 +46,14 @@ class _Problem:
     domains: list[_Domain]
     steps: int
     refill_budget: int
+    first_refill_budget: int
     candidate_queue_limit: int
     free_domains: int
     completion_target: float
     previous_offers: int
+
+    def budget(self, step):
+        return self.first_refill_budget if step == 0 else self.refill_budget
 
     def forecast(self, schedule):
         queued = [domain.pending for domain in self.domains]
@@ -71,7 +75,7 @@ class _Problem:
         previous_offers = self.previous_offers
         for step, actions in enumerate(schedule):
             total = sum(actions)
-            if total > self.refill_budget or sum(queued) + total > self.candidate_queue_limit + 1e-7:
+            if total > self.budget(step) or sum(queued) + total > self.candidate_queue_limit + 1e-7:
                 return None
             objective -= _DISCOUNT**step * _OFFER_CHANGE_COST * abs(total - previous_offers)
             previous_offers = total
@@ -109,7 +113,7 @@ class _Problem:
         completed_before = 0.0
         previous_offers = self.previous_offers
         for step in range(self.steps):
-            limit = min(self.refill_budget, math.floor(self.candidate_queue_limit - sum(queued) + 1e-7))
+            limit = min(self.budget(step), math.floor(self.candidate_queue_limit - sum(queued) + 1e-7))
             actions = [0] * len(self.domains)
             schedule.append(actions)
             completions = sum(min(before, domain.completions) for before, domain in zip(queued, self.domains))
@@ -221,7 +225,7 @@ class _Problem:
             for sign in (1, -1):
                 constrain([(column, sign * weight) for column, weight in difference]
                           + [(changes[step], -1)], sign * previous)
-            constrain(((x, 1) for x in actions[step]), self.refill_budget)
+            constrain(((x, 1) for x in actions[step]), self.budget(step))
             constrain(((q, 1) for q in queues[step]), self.candidate_queue_limit)
         for i, domain in enumerate(self.domains):
             domain_actions = [(x, 1) for x in actions[:, i]]
@@ -259,7 +263,8 @@ class _Problem:
 
 def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_domains,
                   max_outstanding_urls=None, refill_interval_sec=60, horizon_sec=180,
-                  probe_urls=8, method="mip", solve_seconds=15, target_qps=0, previous_offers=0):
+                  probe_urls=8, method="mip", solve_seconds=15, target_qps=0, previous_offers=0,
+                  queue_feedback=None):
     """Forecast several refills and return only the action for the observed snapshot."""
     started = time.monotonic()
     if method not in ("mip", "greedy"):
@@ -282,6 +287,7 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_do
 
     scale = rows[0].allocation_value
     domains = []
+    site_limited_domains = 0
     measured_rates = {}
     for row in rows:
         feedback = performance.get(row.domain_id, {})
@@ -302,17 +308,37 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_do
         # when the offer rate was zero and the queue still has room.
         normalized = row.allocation_value / scale
         value = _OFFER_CHANGE_COST + (1 - _OFFER_CHANGE_COST) * normalized
+        domain_queue = feedback.get("queue", {})
+        site_limited = domain_queue.get("site_blocked_urls", 0) > 0 and not any(
+            domain_queue.get(key, 0)
+            for key in ("ready_urls", "downloader_blocked_urls", "processing_blocked_urls")
+        )
+        site_limited_domains += site_limited
+        reserve_steps = 1 if site_limited else _QUEUE_BUFFER_STEPS
         domains.append(_Domain(
             domain_id=row.domain_id,
             frontier=min(url_budget * steps, row.available_urls) if row.available_urls is not None else url_budget,
             value=value, pending=pending.get(row.domain_id, 0),
-            completions=completions, target=max(probe_urls, _QUEUE_BUFFER_STEPS * completions),
+            completions=completions, target=max(probe_urls, reserve_steps * completions),
         ))
 
     # Pending work outside this frontier snapshot occupies capacity throughout the forecast.
     outside = outstanding - sum(domain.pending for domain in domains)
     active = sum(count > 0 for count in pending.values())
-    problem = _Problem(domains, steps, url_budget, max_outstanding_urls - outside,
+    queue = queue_feedback or {}
+    shared_blocked = queue.get("downloader_blocked_urls", 0) + queue.get("processing_blocked_urls", 0)
+    first_budget = url_budget
+    if queue.get("processing_saturated") or shared_blocked:
+        observed = [stats["observed_completion_qps"] for stats in performance.values()
+                    if isinstance(stats.get("observed_completion_qps"), (int, float))
+                    and math.isfinite(stats["observed_completion_qps"])
+                    and stats["observed_completion_qps"] >= 0]
+        replacement = math.floor(sum(observed) * refill_interval_sec) if observed else previous_offers
+        if completion_target:
+            replacement = min(replacement, math.floor(completion_target))
+        waiting = shared_blocked + queue.get("ready_urls", 0)
+        first_budget = min(url_budget, max(0, replacement - waiting))
+    problem = _Problem(domains, steps, url_budget, first_budget, max_outstanding_urls - outside,
                        max(0, max_active_domains - active), completion_target, previous_offers)
     schedule = problem.greedy()
     objective = problem.evaluate(schedule)
@@ -344,6 +370,7 @@ def allocate_jobs(candidates, pending, performance, *, url_budget, max_active_do
         allocated_urls=sum(plan.values()), planning_steps=steps,
         refill_interval_sec=refill_interval_sec, target_qps=target_qps,
         observed_completion_qps=measured_rates, previous_offers=previous_offers,
+        crawler_queue=queue, first_refill_budget=first_budget, site_limited_domains=site_limited_domains,
         predicted_qps_by_step=[round(done / refill_interval_sec, 2) for done in forecast],
         planned_urls_by_step=[sum(actions) for actions in schedule],
     )

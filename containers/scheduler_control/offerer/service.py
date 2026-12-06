@@ -206,15 +206,15 @@ class OffererService:
         budget = max(0, min(self.cfg.job_url_budget, self.cfg.max_outstanding_job_urls - outstanding))
         if not budget:
             return {"action":"noop","queue_dir":self.cfg.job_api_url,"current_domains":len(pending)}
-        performance = self.job_client.performance()
-        for domain_id, rate in self._observed_completion_qps.items():
-            performance[domain_id] = {**performance.get(domain_id, {}), "observed_completion_qps": rate}
         start,end = self.deriv.shard_range(self.cfg.offerer_id)
         limit = min(self.cfg.peek_hard_cap, 200)
         candidates = self.selector.peek_global_candidates(limit=limit,exclude_domain_ids=set(),shard_start=start,shard_end=end)
         if candidates and hasattr(self.selector,"demand_candidates"):
             candidates = self.selector.demand_candidates(
                 {c.domain_id: budget for c in candidates if c.allocation_value > 0}, start, end)
+        performance, queue_feedback = self.job_client.performance()
+        for domain_id, rate in self._observed_completion_qps.items():
+            performance[domain_id] = {**performance.get(domain_id, {}), "observed_completion_qps": rate}
         plan, details = allocate_jobs(
             candidates, pending, performance, url_budget=self.cfg.job_url_budget,
             max_active_domains=self.cfg.max_domain_files,
@@ -222,7 +222,7 @@ class OffererService:
             refill_interval_sec=self.cfg.scan_interval_sec, horizon_sec=self.cfg.job_planning_horizon_sec,
             probe_urls=self.cfg.job_probe_urls, previous_offers=previous_offers,
             method=self.cfg.job_allocation_method, solve_seconds=self.cfg.job_mip_time_limit_sec,
-            target_qps=self.cfg.job_target_qps,
+            target_qps=self.cfg.job_target_qps, queue_feedback=queue_feedback,
         )
         logger.info("offer.job_plan",extra={"event":"offer.job_plan","plan":plan,"pending":pending,
                     "url_budget":budget,**details})

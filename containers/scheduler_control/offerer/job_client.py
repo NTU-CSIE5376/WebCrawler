@@ -39,7 +39,10 @@ class CrawlJobClient:
 
     def performance(self):
         response = self._request(self.base_url + f"/v1/crawlers/{self.offerer_id}/performance")
-        return {int(key):value for key,value in response.get("domains",{}).items()} if response.get("available") else {}
+        if not response.get("available"):
+            return {}, {}
+        domains = {int(key): value for key, value in response.get("domains", {}).items()}
+        return domains, response.get("queue", {})
 
     def new_reference(self, domain_id):
         return self.prefix + str(domain_id) + "/" + uuid4().hex
