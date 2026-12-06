@@ -2,7 +2,7 @@
 import logging
 import math
 import re
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from itertools import islice
@@ -45,6 +45,7 @@ class _DomainQueue:
     ready_mode: str = "fetch"
     passes: dict = field(default_factory=lambda: {"fetch": 0, "ingest": 0})
     jitter: float = field(default_factory=random)
+    feedback_pending: Counter[int] = field(default_factory=Counter)
     latency: float = 1.0  # Bootstrap estimate until a response supplies download_latency.
 
 
@@ -125,15 +126,57 @@ class ManualBulkCrawlConsumer:
         self.next_job_scan = 0.0
         self.refill()
         if (self.processing_feedback.domains
+                or self.pending_by_mode["ingest"]
                 or self.spider.crawler.settings.getbool("IPC_JOB_INGEST_ENABLED", False)):
             try:
                 feedback = self.pending_dir / "feedback"
                 feedback.mkdir(parents=True, exist_ok=True)
                 write_json(feedback / f"crawler_{self.spider.crawler_id:02d}.json",
-                           self.processing_feedback.snapshot())
+                           self._performance_snapshot())
             except OSError:
                 logger.exception("crawler.processing_feedback_error",
                                  extra={"event":"crawler.processing_feedback_error"})
+
+    def _performance_snapshot(self):
+        snapshot = self.processing_feedback.snapshot()
+        engine = self.spider.crawler.engine
+        downloader = getattr(engine, "downloader", None)
+        scraper_slot = getattr(getattr(engine, "scraper", None), "slot", None)
+        processing_blocked = getattr(scraper_slot, "needs_backout", lambda: False)()
+        downloader_blocked = (len(self.inflight) >= self.concurrency
+                              or not self._global_mode_available("ingest")
+                              or getattr(downloader, "needs_backout", lambda: False)())
+        queue = dict(ready_urls=0, site_blocked_urls=0,
+                     downloader_blocked_urls=0, processing_blocked_urls=0)
+        for slot_key, domain in self.domains.items():
+            if not domain.ingest_pending:
+                continue
+            limit, _ = self._domain_limits(slot_key, domain)
+            slot = getattr(downloader, "slots", {}).get(slot_key)
+            if (not self._slot_mode_available(domain, "ingest", limit) or getattr(slot, "latercall", None)
+                    or slot is not None and len(getattr(slot, "transferring", ())) >= slot.concurrency):
+                reason = "site_blocked_urls"
+            elif processing_blocked:
+                reason = "processing_blocked_urls"
+            elif downloader_blocked:
+                reason = "downloader_blocked_urls"
+            else:
+                reason = "ready_urls"
+            queue[reason] += len(domain.ingest_pending)
+            for domain_id, count in domain.feedback_pending.items():
+                key = str(domain_id)
+                domains = snapshot["domains"]
+                if key not in domains and len(domains) >= self.processing_feedback.max_domains:
+                    continue
+                stats = domains.setdefault(key, {})
+                summary = stats.setdefault("queue", dict.fromkeys(queue, 0))
+                summary[reason] += count
+        snapshot["queue"] = {
+            **queue,
+            "downloader_saturated": downloader_blocked,
+            "processing_saturated": processing_blocked,
+        }
+        return snapshot
 
     def _domain_limits(self, slot_key, domain):
         settings = self.spider.crawler.settings
@@ -167,24 +210,27 @@ class ManualBulkCrawlConsumer:
         return total
 
     def _mode_available(self, domain, mode, limit):
-        if not self._queue(domain, mode) or domain.outstanding >= limit:
-            return False
+        return self._slot_mode_available(domain, mode, limit) and self._global_mode_available(mode)
+
+    def _global_mode_available(self, mode):
         other = "ingest" if mode == "fetch" else "fetch"
         other_work = self.pending_by_mode[other] or self.outstanding_by_mode[other]
         if self.outstanding_by_mode[mode] >= self._source_limit(self.concurrency, mode, other_work):
             return False
-        if self.concurrency == 1 and self.reserve_sources and other_work and self.pending_by_mode[other]:
-            preferred = min(self.mode_passes, key=lambda m: (self.mode_passes[m], m))
-            if mode != preferred:
-                return False
+        if self.concurrency == 1 and self.reserve_sources and self.pending_by_mode[other]:
+            return mode == min(self.mode_passes, key=lambda m: (self.mode_passes[m], m))
+        return True
+
+    def _slot_mode_available(self, domain, mode, limit):
+        if not self._queue(domain, mode) or domain.outstanding >= limit:
+            return False
+        other = "ingest" if mode == "fetch" else "fetch"
         own = domain.ingest_outstanding if mode == "ingest" else domain.outstanding - domain.ingest_outstanding
         other_active = domain.outstanding - own
         if own >= self._source_limit(limit, mode, bool(self._queue(domain, other) or other_active)):
             return False
         if limit == 1 and self.reserve_sources and self._queue(domain, other):
-            preferred = min(domain.passes, key=lambda m: (domain.passes[m], m))
-            if mode != preferred:
-                return False
+            return mode == min(domain.passes, key=lambda m: (domain.passes[m], m))
         return True
 
     def _refresh_ready(self, slot_keys: Iterable[str] | None = None) -> None:
@@ -206,6 +252,12 @@ class ManualBulkCrawlConsumer:
             remaining = len(domain.pending) + len(domain.ingest_pending) + domain.outstanding
             self.ready[slot_key] = remaining * seconds_per_url + domain.jitter
 
+    @staticmethod
+    def _remove_feedback_pending(domain, domain_id, count=1):
+        domain.feedback_pending[domain_id] -= count
+        if domain.feedback_pending[domain_id] == 0:
+            del domain.feedback_pending[domain_id]
+
     def _discard_pending(self, job_id, job):
         if not job.pending:
             return
@@ -217,6 +269,8 @@ class ManualBulkCrawlConsumer:
                 previous = self._queue(domain, mode)
                 pending = deque(entry for entry in previous if entry[0] != job_id)
                 if len(pending) != len(previous):
+                    if job.domain_id is not None:
+                        self._remove_feedback_pending(domain, job.domain_id, len(previous) - len(pending))
                     if mode == "ingest":
                         domain.ingest_pending = pending
                     else:
@@ -236,7 +290,7 @@ class ManualBulkCrawlConsumer:
             )
             for batch in islice(batches, self.max_active_jobs - len(self.jobs)):
                 job_id = batch.path.stem
-                match = re.fullmatch(r"offerer/\d+/domain/(\d+)(?:/[^/]+)?", batch.payload.get("client_reference") or "")
+                match = re.fullmatch(r"offerer/\d+/domain/(\d+)(?:/[^/]+(?:/\d+)?)?", batch.payload.get("client_reference") or "")
                 domain_id = int(match[1]) if match and batch.processing_mode == "ingest" else None
                 self.jobs[job_id] = _ActiveJob(batch=batch, pending=set(batch.remaining), domain_id=domain_id)
                 self.pending_by_mode[batch.processing_mode] += len(batch.remaining)
@@ -247,6 +301,8 @@ class ManualBulkCrawlConsumer:
                     if domain is None:
                         domain = self.domains[slot_key] = _DomainQueue()
                     self._queue(domain, batch.processing_mode).append((job_id, index))
+                    if domain_id is not None:
+                        domain.feedback_pending[domain_id] += 1
                     touched.add(slot_key)
         except Exception:
             self.spider.logger.exception("manual_bulk_crawl.queue_failed")
@@ -277,6 +333,8 @@ class ManualBulkCrawlConsumer:
                     self.release_if_drained(job_id, job)
                     continue
                 self._queue(domain, mode).popleft()
+                if job.domain_id is not None:
+                    self._remove_feedback_pending(domain, job.domain_id)
                 self.pending_by_mode[mode] -= 1
                 self.outstanding_by_mode[mode] += 1
                 other = "fetch" if mode == "ingest" else "ingest"
