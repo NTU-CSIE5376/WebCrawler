@@ -126,6 +126,8 @@ services:
     logging: *loki-logging
 
   crawler:
+    # On the production cgroup v2 runtime this gives weight 200 (default 100).
+    cpu_shares: 2448
     mem_limit: ${CRAWLER_MEMORY_LIMIT:-64g}
     memswap_limit: ${CRAWLER_MEMORY_LIMIT:-64g}
     build:
