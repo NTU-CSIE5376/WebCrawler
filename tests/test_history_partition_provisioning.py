@@ -17,8 +17,8 @@ from containers.scheduler_control.accounting.service import (
     CounterRolloffConfig,
     CounterRolloffService,
 )
-from containers.scheduler_ingest.ingestor import db_ops as ingest_db_ops
-from containers.scheduler_ingest.ingestor.db_ops import IngestDB
+from containers.scheduler_ingest.ingestor.libs import database as ingestion_db
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
 from libs.db.sharding.history_partition import (
     ensure_partitions,
     missing_partition_target,
@@ -181,7 +181,7 @@ def _rec(shard_id, url="https://example.com/a"):
 
 class IngestorSelfHealTest(unittest.TestCase):
     def test_provisions_batch_shards_and_retries(self):
-        db = IngestDB(Session=None)
+        db = DiscoveryDatabase(Session=None)
         attempts = []
 
         def once(recs):
@@ -192,7 +192,7 @@ class IngestorSelfHealTest(unittest.TestCase):
 
         recs = [_rec(123), _rec(7, "https://example.com/b")]
         with patch.object(db, "_process_batch_once", side_effect=once), \
-             patch.object(ingest_db_ops, "ensure_partitions", return_value=[]) as ensure:
+             patch.object(ingestion_db, "ensure_partitions", return_value=[]) as ensure:
             out = db.process_batch(recs)
 
         self.assertEqual(out, ["ok", "ok"])
@@ -202,16 +202,16 @@ class IngestorSelfHealTest(unittest.TestCase):
         self.assertEqual(list(months), [NOV])
 
     def test_other_errors_are_reraised_without_provisioning(self):
-        db = IngestDB(Session=None)
+        db = DiscoveryDatabase(Session=None)
         with patch.object(db, "_process_batch_once", side_effect=RuntimeError("deadlock")), \
-             patch.object(ingest_db_ops, "ensure_partitions") as ensure:
+             patch.object(ingestion_db, "ensure_partitions") as ensure:
             with self.assertRaisesRegex(RuntimeError, "deadlock"):
                 db.process_batch([_rec(1)])
         ensure.assert_not_called()
 
     def test_retries_even_if_provisioning_itself_fails(self):
         """A concurrent ingestor may win the CREATE race; the retry still runs."""
-        db = IngestDB(Session=None)
+        db = DiscoveryDatabase(Session=None)
         calls = []
 
         def once(recs):
@@ -221,7 +221,7 @@ class IngestorSelfHealTest(unittest.TestCase):
             return ["ok"]
 
         with patch.object(db, "_process_batch_once", side_effect=once), \
-             patch.object(ingest_db_ops, "ensure_partitions", side_effect=RuntimeError("dup type")):
+             patch.object(ingestion_db, "ensure_partitions", side_effect=RuntimeError("dup type")):
             self.assertEqual(db.process_batch([_rec(123)]), ["ok"])
 
 
