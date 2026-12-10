@@ -18,10 +18,16 @@ def current_interval(interval_minutes: int) -> Tuple[str, str]:
 
     return bucket.strftime("%Y%m%d"), bucket.strftime("%H%M")
 
-def interval_ready(date: str, time: str, interval_minutes: int) -> bool:
+def interval_ready(
+    date: str,
+    time: str,
+    interval_minutes: int,
+    *,
+    close_grace_minutes: int | None = None,
+) -> bool:
     start = parse_date_time(date, time)
-    # Wait twice as long for greater robustness.
-    end = start + timedelta(minutes=interval_minutes*2)
+    grace = interval_minutes if close_grace_minutes is None else close_grace_minutes
+    end = start + timedelta(minutes=interval_minutes + grace)
     now = datetime.now(timezone.utc)
     return now >= end
 
@@ -59,10 +65,15 @@ class FolderReader:
         base_dir: str,
         progress: Progress,
         interval_minutes: int,
+        *,
+        close_grace_minutes: int | None = None,
     ):
+        if close_grace_minutes is not None and close_grace_minutes < 0:
+            raise ValueError("close_grace_minutes must be nonnegative")
         self.base = Path(base_dir)
         self.progress = progress
         self.interval_minutes = interval_minutes
+        self.close_grace_minutes = close_grace_minutes
 
     def iter_ready_folders(self) -> Iterable[Tuple[str, str, Path]]:
         if not self.base.exists():
@@ -78,7 +89,9 @@ class FolderReader:
                 time = time_dir.name
                 if self.progress.seen(date, time):
                     continue
-                if not interval_ready(date, time, self.interval_minutes):
+                if not interval_ready(
+                    date, time, self.interval_minutes, close_grace_minutes=self.close_grace_minutes
+                ):
                     return
                 yield date, time, time_dir
 

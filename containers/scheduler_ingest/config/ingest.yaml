@@ -4,6 +4,8 @@ router:
   ingestor_dir_template: "/data/ipc/crawl_result/ingestor_{id:02d}"
   stats_dir: "/data/ipc/stats"
   interval_minutes: 10
+  scan_sleep_minutes: 2
+  folder_close_grace_minutes: 5
 
   num_shards: 256
   shards_per_ingestor: 16
@@ -28,6 +30,8 @@ ingestor:
   result_dir_template: "/data/ipc/crawl_result/ingestor_{id:02d}"
   stats_dir: "/data/ipc/stats"
   interval_minutes: 10
+  scan_sleep_minutes: 2
+  folder_close_grace_minutes: 5
 
 extractor:
   progress_template: "/data/ipc/progress/extractor/{id:02d}.json"
