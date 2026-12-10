@@ -969,3 +969,59 @@ def test_priority_updates_replace_entries_and_capped_domains_leave_queue(queue):
         assert set(consumer.ready) == {"a.example"}
     finally:
         consumer.close()
+
+
+def test_feedback_measures_admission_through_persisted_result_not_headers(queue,monkeypatch):
+    from containers.crawler.crawler import manual_bulk_crawls as module
+    enqueue,factory,_=queue
+    path=enqueue('ingest',1)
+    import json
+    payload=json.loads(path.read_text());payload['client_reference']='offerer/0/domain/1944/unique';path.write_text(json.dumps(payload))
+    clock=[100.0];monkeypatch.setattr(module,'monotonic',lambda:clock[0])
+    consumer,requests=factory(concurrency=1)
+    try:
+        consumer.poll()
+        clock[0]=105.0
+        consumer.save('ingest',0,download_latency=.1,final_url=requests[0].url,status_code=200)
+        domain=consumer.processing_feedback.snapshot()['domains']['1944']
+        assert domain['service_latency_sec']==5.0
+        assert domain['observed_parallelism']==1
+    finally:consumer.close()
+
+
+def test_feedback_splits_site_and_shared_blocking_by_domain(queue):
+    enqueue, factory, _ = queue
+    for key, domain, host in (("first", 1944, "a.example"), ("second", 270, "b.example")):
+        path = enqueue(key, urls=[f"https://{host}/{i}" for i in range(3)])
+        payload = json.loads(path.read_text())
+        payload["client_reference"] = f"offerer/0/domain/{domain}/batch/10000"
+        path.write_text(json.dumps(payload))
+    consumer, _ = factory(concurrency=2, domain_concurrency=1)
+    scraper = SimpleNamespace(needs_backout=lambda: True)
+    downloader = SimpleNamespace(needs_backout=lambda: True, slots={})
+    consumer.spider.crawler.engine.scraper = SimpleNamespace(slot=scraper)
+    consumer.spider.crawler.engine.downloader = downloader
+    try:
+        consumer._load_jobs()
+        consumer.domains["a.example"].outstanding = 1
+        snapshot = consumer._performance_snapshot()
+        assert snapshot["queue"] == {
+            "ready_urls": 0,
+            "site_blocked_urls": 3,
+            "downloader_blocked_urls": 0,
+            "processing_blocked_urls": 3,
+            "downloader_saturated": True,
+            "processing_saturated": True,
+        }
+        assert snapshot["domains"]["1944"]["queue"]["site_blocked_urls"] == 3
+        assert snapshot["domains"]["270"]["queue"]["processing_blocked_urls"] == 3
+
+        scraper.needs_backout = lambda: False
+        assert consumer._performance_snapshot()["queue"]["downloader_blocked_urls"] == 3
+        downloader.needs_backout = lambda: False
+        assert consumer._performance_snapshot()["domains"]["270"]["queue"]["ready_urls"] == 3
+
+        consumer._discard_pending("second", consumer.jobs["second"])
+        assert "270" not in consumer._performance_snapshot()["domains"]
+    finally:
+        consumer.close()
