@@ -46,6 +46,7 @@ jobs:
           tests/test_mgl_pself_v2_runtime.py
           tests/test_scorer_score_change.py
           tests/test_ingest_write_time_rescore.py
+          tests/test_bulk_rescore_scripts.py
 
   golden_inject:
     name: golden_inject
