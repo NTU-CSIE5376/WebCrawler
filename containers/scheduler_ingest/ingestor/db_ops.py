@@ -16,6 +16,9 @@ from tenacity import before_sleep_log, retry, retry_if_exception, stop_after_att
 from libs.db.sharding.history_partition import ensure_partitions, missing_partition_target
 from libs.ipc.new_link_record import SOURCE_NATURAL, SOURCE_YOUTUBE_CHANNEL
 from libs.scoring.golden_discovery_runtime import GoldenDiscoveryRuntimeScorer
+from libs.scoring.score_update import should_write
+
+from . import write_time_rescore as wtr
 
 LOGGER = logging.getLogger("ingestor")
 _DIALECT = PGDialect_psycopg2(dbapi=psycopg2)
@@ -187,9 +190,23 @@ class IngestDB:
         inline_ranker: GoldenDiscoveryRuntimeScorer | None = None,
         inline_score_timeout_sec: float = 10.0,
         inline_score_batch_size: int = 5000,
+        mgl_v2_ranker=None,
+        rescore_existing: bool = False,
+        score_change_min_dlogit: float = 0.1,
+        rescore_stats_interval_sec: float = 60.0,
     ):
         self.Session = Session
         self.inline_ranker = inline_ranker
+        # MGL P_self v2 (row-based): when set it scores new natural links from
+        # their full discovery record instead of the URL-only v1 inline ranker,
+        # and with rescore_existing it rescores existing frontier rows at write
+        # time (see write_time_rescore). None = today's behaviour.
+        self.mgl_v2_ranker = mgl_v2_ranker
+        self.rescore_existing = bool(rescore_existing and mgl_v2_ranker is not None)
+        self.score_change_min_dlogit = float(score_change_min_dlogit)
+        self.rescore_stats_interval_sec = rescore_stats_interval_sec
+        self._rescore_stats: Counter = Counter()
+        self._rescore_stats_at = time.monotonic()
         self.inline_score_timeout_sec = inline_score_timeout_sec
         self.inline_score_batch_size = max(1, inline_score_batch_size)
         # domain_id -> (is_frozen, monotonic time it was read)
@@ -218,6 +235,108 @@ class IngestDB:
             cur.execute(f"SELECT url FROM {table} WHERE url = ANY(%s)", (chunk,))
             existing.update(row[0] for row in cur.fetchall())
         return existing
+
+    def _existing_rows(self, cur, table: str, urls: list[str]) -> dict[str, "wtr.ExistingRow"]:
+        """Stored model inputs of every url already in `table` (keys = existence set)."""
+        if not urls:
+            return {}
+        cols = ", ".join(wtr.EXISTING_COLUMNS)
+        found: dict[str, wtr.ExistingRow] = {}
+        for chunk in self._chunks(urls, EXISTING_URL_LOOKUP_BATCH_SIZE):
+            cur.execute(f"SELECT {cols} FROM {table} WHERE url = ANY(%s)", (chunk,))
+            found.update(wtr.ExistingRow.from_db(row) for row in cur.fetchall())
+        return found
+
+    def _score_rows_until(self, recs: list[dict], deadline: float) -> dict[str, float]:
+        """MGL v2 scores for `recs` in inline_score_batch_size chunks until `deadline`."""
+        out: dict[str, float] = {}
+        for offset in range(0, len(recs), self.inline_score_batch_size):
+            if time.monotonic() >= deadline:
+                break
+            chunk = recs[offset:offset + self.inline_score_batch_size]
+            scores = self.mgl_v2_ranker.score_many_rows(chunk)
+            if len(scores) != len(chunk):
+                raise RuntimeError(f"mgl v2 ranker returned {len(scores)} scores for {len(chunk)} rows")
+            out.update((r["url"], float(s)) for r, s in zip(chunk, scores))
+        return out
+
+    def _mgl_v2_scores(
+        self, shard_id: int, unique_items: list[tuple[int, dict]], existing: dict[str, "wtr.ExistingRow"],
+    ) -> tuple[dict[str, float], dict[str, float], datetime | None]:
+        """(scores for new urls, scores to write for existing urls, scored_at).
+
+        Inference failures never fail the ingest batch: if the model raises or returns the wrong
+        number of scores, the URLs and link metadata are still written, new URLs stay unscored
+        (url_score_updated_at NULL, picked up by the background ranker) and existing rows keep their
+        score. One ingest_mgl_v2_error line per failure records the shard and how many new URLs were
+        left unscored and how many triggered rescores were skipped.
+        """
+        if self.inline_score_timeout_sec <= 0:
+            return {}, {}, None
+        deadline = time.monotonic() + self.inline_score_timeout_sec
+        scored_at = datetime.now(timezone.utc)
+        recs = [rec for _, rec in unique_items if rec.get("url_priority") is None]
+        new_recs = [rec for rec in recs if rec["url"] not in existing]
+        planned = (wtr.plan(existing, [rec for rec in recs if rec["url"] in existing])
+                   if self.rescore_existing else [])
+        st = self._rescore_stats
+        st["new_links"] += len(new_recs)
+        try:
+            new_scores = self._score_rows_until(new_recs, deadline)
+        except Exception as e:
+            self._log_mgl_v2_error(shard_id, "new_links", e, new_unscored=len(new_recs),
+                                   rescore_skipped=len(planned))
+            if self.rescore_existing:
+                st["existing_links"] += sum(1 for rec in recs if rec["url"] in existing)
+                st["rescore_triggered"] += len(planned)
+                st["rescore_skipped_error"] += len(planned)
+            self._flush_rescore_stats()
+            return {}, {}, None
+        st["new_scored"] += len(new_scores)
+        rescore: dict[str, float] = {}
+        if self.rescore_existing:
+            st["existing_links"] += sum(1 for rec in recs if rec["url"] in existing)
+            st["rescore_triggered"] += len(planned)
+            try:
+                got = self._score_rows_until(planned, deadline)
+            except Exception as e:
+                self._log_mgl_v2_error(shard_id, "rescore_existing", e, new_unscored=0,
+                                       rescore_skipped=len(planned))
+                st["rescore_skipped_error"] += len(planned)
+                got = {}
+            for url, score in got.items():
+                old = existing[url]
+                if should_write(old.url_score, old.scored, score, self.score_change_min_dlogit):
+                    rescore[url] = score
+            st["rescore_scored"] += len(got)
+            st["rescore_written"] += len(rescore)
+            st["rescore_unchanged"] += len(got) - len(rescore)
+        if len(new_scores) < len(new_recs):
+            st["timeout_batches"] += 1
+        self._flush_rescore_stats()
+        return new_scores, rescore, (scored_at if (new_scores or rescore) else None)
+
+    def _log_mgl_v2_error(self, shard_id: int, stage: str, error: Exception, *, new_unscored: int,
+                          rescore_skipped: int) -> None:
+        self._rescore_stats["inference_errors"] += 1
+        LOGGER.error(
+            "golden_discovery_ranker_v1.ingest_mgl_v2_error",
+            extra={"event": "golden_discovery_ranker_v1.ingest_mgl_v2_error", "shard_id": shard_id,
+                   "stage": stage, "error": f"{type(error).__name__}: {error}",
+                   "new_unscored": new_unscored, "rescore_skipped": rescore_skipped},
+        )
+
+    def _flush_rescore_stats(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not self._rescore_stats or (not force and now - self._rescore_stats_at < self.rescore_stats_interval_sec):
+            return
+        LOGGER.info(
+            "golden_discovery_ranker_v1.ingest_mgl_v2_stats",
+            extra={"event": "golden_discovery_ranker_v1.ingest_mgl_v2_stats",
+                   "interval_s": round(now - self._rescore_stats_at, 1), **dict(self._rescore_stats)},
+        )
+        self._rescore_stats = Counter()
+        self._rescore_stats_at = now
 
     def _url_hashes(self, cur, table: str, urls: list[str]) -> dict[str, str | None]:
         """content_hash of every url already in `table` (None-valued when the
@@ -630,11 +749,21 @@ class IngestDB:
         # so "newly inserted vs. pre-existing" is determined from a pre-upsert
         # existence check rather than RETURNING ... (xmax = 0). The same
         # lookup also tells the inline ranker which urls are new.
-        existing_before = self._existing_urls(cur, tcur, [rec["url"] for _, rec in unique_items])
+        unique_urls_all = [rec["url"] for _, rec in unique_items]
+        if self.rescore_existing:
+            existing = self._existing_rows(cur, tcur, unique_urls_all)
+        else:
+            existing = dict.fromkeys(self._existing_urls(cur, tcur, unique_urls_all))
+        existing_before = set(existing)
 
         score_by_url: dict[str, float] = {}
         score_updated_at = None
-        if self.inline_ranker is not None:
+        if self.mgl_v2_ranker is not None:
+            # New urls: scored from the full record. Existing urls (rescore_existing):
+            # only those whose score should be rewritten end up in the dict.
+            new_scores, rescore_by_url, score_updated_at = self._mgl_v2_scores(shard_id, unique_items, existing)
+            score_by_url = {**new_scores, **rescore_by_url}
+        elif self.inline_ranker is not None:
             # Crawler-assigned priorities bypass the model.
             unique_urls = [
                 rec["url"] for _, rec in unique_items if rec.get("url_priority") is None
@@ -691,6 +820,24 @@ class IngestDB:
             f"{tcur}.source IN ({SOURCE_NATURAL}, {SOURCE_YOUTUBE_CHANNEL}) AND "
             f"EXCLUDED.url_score > COALESCE({tcur}.url_score, 0)"
         )
+        # Write-time rescore (MGL v2): an existing natural frontier row takes the
+        # new score only when the ingestor decided to write it, which it signals
+        # by a non-NULL EXCLUDED.url_score_updated_at on a natural record. Off =
+        # the clause is absent and natural records never touch url_score.
+        if self.rescore_existing:
+            resc = (
+                f"EXCLUDED.source = {SOURCE_NATURAL} AND EXCLUDED.url_score_updated_at IS NOT NULL AND "
+                f"{tcur}.source = {SOURCE_NATURAL} AND COALESCE({tcur}.url_score, 0) <= 1.0 AND "
+                f"{tcur}.should_crawl IS NOT FALSE"
+            )
+            score_case = (f"WHEN {prio}\n                THEN EXCLUDED.url_score"
+                          f"\n                WHEN {resc}\n                THEN EXCLUDED.url_score")
+            at_case = (f"WHEN {prio}\n                THEN EXCLUDED.url_score_updated_at"
+                       f"\n                WHEN {resc}\n                THEN EXCLUDED.url_score_updated_at")
+        else:
+            # byte-identical to the pre-v2 statement
+            score_case = f"WHEN {prio}\n                THEN EXCLUDED.url_score"
+            at_case = f"WHEN {prio}\n                THEN EXCLUDED.url_score_updated_at"
         inserted_rows = execute_values(
             cur,
             f"""
@@ -712,10 +859,8 @@ class IngestDB:
                 THEN EXCLUDED.discovery_source_type ELSE {tcur}.discovery_source_type END,
               parent_page_score = CASE WHEN {pref}
                 THEN EXCLUDED.parent_page_score ELSE {tcur}.parent_page_score END,
-              url_score = CASE WHEN {prio}
-                THEN EXCLUDED.url_score ELSE {tcur}.url_score END,
-              url_score_updated_at = CASE WHEN {prio}
-                THEN EXCLUDED.url_score_updated_at ELSE {tcur}.url_score_updated_at END,
+              url_score = CASE {score_case} ELSE {tcur}.url_score END,
+              url_score_updated_at = CASE {at_case} ELSE {tcur}.url_score_updated_at END,
               source = CASE WHEN {prio}
                 THEN EXCLUDED.source ELSE {tcur}.source END
             RETURNING url

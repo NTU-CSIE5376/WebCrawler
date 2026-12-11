@@ -8,6 +8,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 CONTROL = ROOT / "containers/scheduler_control/config/control.yaml"
 SITEMAP = ROOT / "containers/sitemap_patroller/config/sitemap.yaml"
+INGEST = ROOT / "containers/scheduler_ingest/config/ingest.yaml"
 
 
 def test_supervisor_workers_match_scorer_configuration():
@@ -21,7 +22,7 @@ def test_supervisor_workers_match_scorer_configuration():
     assert program.getint("numprocs") == cfg["num_workers"] == 16
 
 
-def test_scorer_starts_approved_model_without_private_model_overrides(monkeypatch):
+def _run_scorer_with_tracked_config(monkeypatch, extra_env=None):
     from containers.scheduler_control.scorer import main
 
     for name in list(main.os.environ):
@@ -29,6 +30,8 @@ def test_scorer_starts_approved_model_without_private_model_overrides(monkeypatc
             monkeypatch.delenv(name)
     # Compose enables the service; model selection comes from the tracked YAML.
     monkeypatch.setenv(main.ENV_PREFIX + "_ENABLED", "true")
+    for name, value in (extra_env or {}).items():
+        monkeypatch.setenv(main.ENV_PREFIX + "_" + name, value)
     monkeypatch.setattr(main, "configure_logging", lambda **kwargs: None)
     monkeypatch.setattr(main, "create_engine", lambda *args, **kwargs: None)
     monkeypatch.setattr(main, "sessionmaker", lambda **kwargs: None)
@@ -47,13 +50,21 @@ def test_scorer_starts_approved_model_without_private_model_overrides(monkeypatc
         loaded["fallback"] = v1_scorer
         return v2
 
+    mgl = SimpleNamespace(metadata={"model_name": "mgl_pself_v2"}, feature_version="mgl_pself_v2")
+
+    def load_mgl(path):
+        loaded["mgl_path"] = path
+        return mgl
+
     monkeypatch.setattr(main.GoldenDiscoveryRuntimeScorer, "load", load_v1)
     monkeypatch.setattr(main.GoldenDiscoveryRuntimeScorerV2, "load", load_v2)
+    monkeypatch.setattr(main, "load_mgl_scorer", load_mgl)
 
     class Service:
-        def __init__(self, *, cfg, Session, scorer):
+        def __init__(self, *, cfg, Session, scorer, shadow_scorer=None, mgl_live=False):
             loaded["config"] = cfg
             loaded["scorer"] = scorer
+            loaded["mgl"] = (shadow_scorer, mgl_live)
 
         def run_once(self):
             loaded["ran"] = True
@@ -63,15 +74,85 @@ def test_scorer_starts_approved_model_without_private_model_overrides(monkeypatc
         "sys.argv", ["scorer", "--config", str(CONTROL), "--worker-id", "15", "--once"]
     )
     main.main()
+    loaded["mgl_scorer"] = mgl
+    return loaded, v1, v2
 
+
+def test_scorer_starts_approved_model_without_private_model_overrides(monkeypatch):
+    loaded, v1, v2 = _run_scorer_with_tracked_config(monkeypatch)
+
+    # The legacy artifacts stay loaded for an explicit MGL rollback.
     assert loaded["v2"] == "/app/artifacts/golden_discovery_ranker_v2.joblib"
     assert loaded["v1"] == "/app/artifacts/golden_discovery_ranker_v1.joblib"
+    # Approved production config: MGL P_self v2 live, scoring only rows left unscored.
+    assert loaded["mgl_path"] == "/app/artifacts/mgl_pself_v2.joblib"
+    assert loaded["mgl"] == (loaded["mgl_scorer"], True)
+    assert loaded["config"].rescore_before is None
+    assert loaded["config"].rescore_ttl_days == 0
+    assert loaded["config"].min_age_days == 0
+    assert loaded["config"].score_change_min_dlogit == 0.1
+    assert loaded["config"].unscored_query == "hint"
+    assert loaded["config"].unscored_fallback_minutes == 60
+    assert loaded["config"].unscored_all_domains is True
     assert loaded["fallback"] is v1.score_many
     assert loaded["scorer"] is v2
     assert loaded["config"].num_workers == 16
     assert loaded["config"].statement_timeout_sec == 30
     assert loaded["config"].domain_priority_steering_enabled is True
     assert loaded["ran"] is True
+
+
+def test_scorer_kill_switches_restore_legacy_scoring(monkeypatch):
+    loaded, _, v2 = _run_scorer_with_tracked_config(monkeypatch, {
+        "MGL_LIVE_ENABLED": "false", "RESCORE_TTL_DAYS": "5", "MIN_AGE_DAYS": "3", "UNSCORED_QUERY": "lateral",
+    })
+
+    assert "mgl_path" not in loaded
+    assert loaded["mgl"] == (None, False)
+    assert loaded["scorer"] is v2
+    assert (loaded["config"].rescore_ttl_days, loaded["config"].min_age_days) == (5, 3)
+    assert loaded["config"].unscored_query == "lateral"
+
+
+def _load_ingest_scorers_from_tracked_config(monkeypatch, extra_env=None):
+    from containers.scheduler_ingest.ingestor import main as ingest_main
+    from libs.scoring import mgl_pself_v2_runtime
+
+    for name in list(ingest_main.os.environ):
+        if name.startswith(ingest_main.RANKER_ENV_PREFIX + "_"):
+            monkeypatch.delenv(name)
+    for name, value in (extra_env or {}).items():
+        monkeypatch.setenv(ingest_main.RANKER_ENV_PREFIX + "_" + name, value)
+    loaded = {}
+    mgl = SimpleNamespace(metadata={"model_name": "mgl_pself_v2"}, feature_version="mgl_pself_v2")
+
+    def load_mgl(path):
+        loaded["mgl_path"] = path
+        return mgl
+
+    monkeypatch.setattr(mgl_pself_v2_runtime.MglPselfV2Scorer, "load", staticmethod(load_mgl))
+    monkeypatch.setattr(ingest_main, "_load_inline_ranker", lambda raw: None)
+    raw = yaml.safe_load(INGEST.read_text())
+    return ingest_main._load_inline_scorers(raw), loaded, mgl
+
+
+def test_ingest_scores_with_approved_mgl_v2_at_write_time(monkeypatch):
+    (v1, v2, rescore_existing, min_dlogit), loaded, mgl = _load_ingest_scorers_from_tracked_config(monkeypatch)
+
+    assert loaded["mgl_path"] == "/app/artifacts/mgl_pself_v2.joblib"
+    assert v1 is None
+    assert v2 is mgl
+    assert rescore_existing is True
+    assert min_dlogit == 0.1
+
+
+def test_ingest_kill_switch_turns_mgl_v2_off(monkeypatch):
+    (_, v2, rescore_existing, _), loaded, _ = _load_ingest_scorers_from_tracked_config(
+        monkeypatch, {"INGEST_MGL_V2_ENABLED": "false"})
+
+    assert "mgl_path" not in loaded
+    assert v2 is None
+    assert rescore_existing is False
 
 
 def test_patrol_loads_approved_cadence_without_database_access(monkeypatch):

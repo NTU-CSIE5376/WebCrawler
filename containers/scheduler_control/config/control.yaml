@@ -35,6 +35,22 @@ gc:
   frontier_cap: 1000000
   yield_floor: 0.01
   sample_percent: 0.5
+  # Optional freeze rule (default on): freeze on the recent fetch success rate
+  # ok / (ok + fail) from domain_stats_daily over freeze_window_days, instead
+  # of yield_floor on (URLs ever fetched / all URLs), which freezes healthy
+  # domains with a large frontier. Freeze below freeze_success_floor, unfreeze
+  # at or above unfreeze_success_floor (keep the state in between, and when the
+  # window has fewer than freeze_min_attempts fetches); always unfreeze once
+  # pending <= frontier_cap. yield_floor is only used with the kill switch
+  # GC_FREEZE_BY_SUCCESS_RATE=false. GC_FREEZE_DRY_RUN=true logs gc.freeze /
+  # gc.unfreeze decisions without writing. Env overrides: GC_FREEZE_WINDOW_DAYS,
+  # GC_FREEZE_SUCCESS_FLOOR, GC_UNFREEZE_SUCCESS_FLOOR, GC_FREEZE_MIN_ATTEMPTS.
+  # freeze_by_success_rate: true
+  # freeze_window_days: 7
+  # freeze_success_floor: 0.5
+  # unfreeze_success_floor: 0.75
+  # freeze_min_attempts: 200
+  # freeze_dry_run: false
 
   # Eviction. should_crawl=TRUE means never scheduled (so never fetched); a
   # URL the offerer has had this many days to schedule and never did is dead
@@ -42,6 +58,17 @@ gc:
   stale_pending_days: 60
   frozen_pending_days: 7
   batch_size: 5000
+  # Optional. frozen_evict_hash_sliced (default true): evict frozen-domain rows
+  # by yb_hash_code(url) slices of the primary key, without ORDER BY. The old
+  # single first_seen-ordered query sorts every eligible row of the shard and
+  # fails with temp_file_limit (1 GB) once a frozen domain holds several
+  # million rows. Kill switch: GC_FROZEN_EVICT_HASH_SLICED=false.
+  # frozen_evict_max_rows_per_shard (default 0 = no limit; env
+  # GC_FROZEN_EVICT_MAX_ROWS_PER_SHARD) caps frozen eviction per shard per daily
+  # pass. Startup logs gc.frozen_evict.hash_sliced|ordered; each shard with
+  # frozen domains logs gc.frozen_shard_evicted.
+  # frozen_evict_hash_sliced: true
+  # frozen_evict_max_rows_per_shard: 0
 
   # Daily UTC schedule, offset from accounting (03:00) to avoid overlap.
   run_hour_utc: 4
@@ -105,11 +132,75 @@ golden_discovery_ranker_v1:
   # is no longer write-once.
   #   rescore_ttl_days: re-pick a URL once its score is older than this many days
   #     (plus all never-scored rows). Must be >= one-full-pass time or scores
-  #     fall behind. Keep the existing TTL during configuration alignment;
-  #     validate full-pass time with the 16-worker deployment before retuning.
-  #     Override with GOLDEN_DISCOVERY_RANKER_V1_RESCORE_TTL_DAYS. 0 = write-once.
+  #     fall behind. Override with GOLDEN_DISCOVERY_RANKER_V1_RESCORE_TTL_DAYS.
+  #     0 = write-once.
   #   min_age_days: don't score a URL until it has aged this long in the DB, so
   #     its inlinks/anchors settle first; it keeps the v1 inline score until then.
   #     Override with GOLDEN_DISCOVERY_RANKER_V1_MIN_AGE_DAYS. 0 = no gate.
-  rescore_ttl_days: 5
-  min_age_days: 3
+  # Approved production values (MGL P_self v2 live since 2026-12-02): 0 and 0.
+  # The ingestor scores new links and rescores existing rows at write time, so
+  # the ranker only scores rows left unscored (unscored_only mode). A TTL above
+  # 0 rewrites url_score_updated_at on every row each cycle, which leaves rescore
+  # index tombstones, and while mgl_live is off it overwrites MGL scores with the
+  # legacy model.
+  rescore_ttl_days: 0
+  min_age_days: 0
+  # MGL P_self shadow (step R1 of the MGL scorer design). When on, every scored
+  # batch is also scored by the MGL frontier model and one
+  # golden_discovery_ranker_v1.mgl_shadow log line records how it would re-rank
+  # the batch (spearman vs live score, top-10% overlap, expected golden).
+  # Shadow scores are never written to the DB. Off by default; kill switch:
+  # GOLDEN_DISCOVERY_RANKER_V1_MGL_SHADOW_ENABLED=false. A missing or invalid
+  # artifact logs mgl_shadow.disabled and the ranker keeps running without it.
+  mgl_shadow_enabled: false
+  # Shared by shadow and live. The approved production artifact is MGL P_self v2.
+  mgl_shadow_artifact: "/app/artifacts/mgl_pself_v2.joblib"
+  # MGL P_self live (step R2). When on, the ranker writes the MGL score (a
+  # calibrated next-batch golden probability, no golden-derived feature) to
+  # url_score instead of the v2 score, using mgl_shadow_artifact. Scope, TTL and
+  # min-age gates are unchanged, and url_score > 1 (inject/manual) is still never
+  # touched. Live wins over shadow: v2 is not computed for live batches. Every
+  # score written while live comes from MGL: a batch whose MGL scoring fails (or
+  # returns the wrong number of scores) logs mgl_live_error action=rollback and is
+  # rolled back, so url_score and url_score_updated_at stay unchanged and the rows
+  # are retried by a later batch. The legacy artifact stays loaded only for an
+  # explicit rollback (mgl_live_enabled: false). Startup
+  # logs mgl_live.enabled / mgl_live.disabled (reason config or
+  # artifact_load_failed). With mgl_live on, an MGL artifact that does not load
+  # fails startup (it would otherwise write legacy scores); a shadow-only load
+  # failure just disables the shadow. On in the approved production config; kill
+  # switch: GOLDEN_DISCOVERY_RANKER_V1_MGL_LIVE_ENABLED=false, then restart the
+  # workers (rows already written keep the MGL score until the TTL re-scores
+  # them). Roll back scheduler_ingest's ingest_mgl_v2_enabled together with it.
+  mgl_live_enabled: true
+  # MGL-only mode: with mgl_live on and a loadable MGL artifact, a MISSING legacy
+  # artifact_path no longer stops startup; it logs legacy_scorer.disabled
+  # reason=mgl_only (a failed MGL batch is rolled back, as with the legacy
+  # artifact present). A legacy artifact that exists but fails to load still
+  # fails startup.
+  # MGL P_self v2 (mgl_pself_v2.joblib, picked by the artifact's feature_version)
+  # writes the RAW model probability, not the calibrated one. With v2 live and
+  # the ingestor scoring at write time, periodic TTL rescoring adds nothing (the
+  # model has no time-dependent input), so after the one-shot backfill
+  # rescore_ttl_days and min_age_days are 0 (above). Both keys below are optional:
+  #   rescore_before: one-shot backfill cutoff (ISO timestamp, usually the v2
+  #     switch time). Replaces the TTL clause: rows scored before it are rescored
+  #     once. Env: GOLDEN_DISCOVERY_RANKER_V1_RESCORE_BEFORE. Unset = TTL.
+  #   score_change_min_dlogit: keep the stored url_score when the new score is
+  #     within this many log-odds (only url_score_updated_at advances, the
+  #     offerer's url_score index entry is not rewritten). 0.1 recommended with
+  #     v2. Env: GOLDEN_DISCOVERY_RANKER_V1_SCORE_CHANGE_MIN_DLOGIT. 0 = always write.
+  # rescore_before: "2026-12-01T00:00:00+00:00"
+  score_change_min_dlogit: 0.1
+  # unscored_only mode (rescore_ttl_days 0, no rescore_before). Code defaults are
+  # lateral / 60 / false; see GoldenDiscoveryRankerConfig in scorer/service.py.
+  #   unscored_query: "hint" pins the per-domain LATERAL search to the rescore
+  #     index with pg_hint_plan; a statement timeout switches that shard to
+  #     "single_scan" for unscored_fallback_minutes. "lateral" is the kill switch.
+  #     Env: GOLDEN_DISCOVERY_RANKER_V1_UNSCORED_QUERY.
+  #   unscored_all_domains: also score never-scored rows of domain_score = 0 or
+  #     unregistered domains once the domain_score > 0 search is empty.
+  #     Env: GOLDEN_DISCOVERY_RANKER_V1_UNSCORED_ALL_DOMAINS.
+  unscored_query: "hint"
+  unscored_fallback_minutes: 60
+  unscored_all_domains: true

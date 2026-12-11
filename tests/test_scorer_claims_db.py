@@ -40,11 +40,16 @@ class RankerClaimDatabaseTest(unittest.TestCase):
                 url TEXT PRIMARY KEY, domain_id BIGINT, should_crawl BOOLEAN,
                 first_seen TIMESTAMPTZ, url_score DOUBLE PRECISION,
                 url_score_updated_at TIMESTAMPTZ, inlink_count_approx BIGINT,
-                inlink_count_external BIGINT, anchor_text TEXT)""")
+                inlink_count_external BIGINT, anchor_text TEXT,
+                discovery_source_type SMALLINT NOT NULL DEFAULT 0,
+                discovered_from VARCHAR)""")
             # Correctness fixtures do not need a secondary index. Production
             # index use is checked separately with a non-executing EXPLAIN.
             cur.execute("SELECT to_regprocedure('yb_lock_status(oid,uuid)') IS NOT NULL")
             cls.yugabyte = cur.fetchone()[0]
+            # YugabyteDB preloads pg_hint_plan; stock PostgreSQL (CI's postgres:16) does not.
+            cur.execute("SELECT current_setting('pg_hint_plan.enable_hint', true)")
+            cls.pg_hint_plan = cur.fetchone()[0] == "on"
 
     @classmethod
     def _remove_schema(cls):
@@ -140,7 +145,8 @@ class RankerClaimDatabaseTest(unittest.TestCase):
         self.assertEqual(caught.exception.pgcode,"55P03")
         probe.rollback(); a.rollback()
         new = self.claim(a)
-        self.assertEqual(old,new)
+        # The claim also returns the MGL columns; the legacy query has only the first four.
+        self.assertEqual(old,[r[:4] for r in new])
         self.assertEqual([r[0] for r in new],[self.url(1,i) for i in range(3)])
         with probe.cursor() as cur:
             cur.execute("SELECT url FROM url_state_current_000 WHERE url=%s FOR UPDATE NOWAIT", (self.url(2,0),))
@@ -220,7 +226,8 @@ class RankerClaimDatabaseTest(unittest.TestCase):
                         thread=threading.Thread(target=update_after_snapshot)
                         # Delay the first claim after its statement snapshot.
                         # The scalar subquery runs once, before rows are locked.
-                        query=query.replace("u.anchor_text\n","u.anchor_text || (SELECT pg_sleep(.3))::text\n",1)
+                        query=query.replace("u.anchor_text,\n","u.anchor_text || (SELECT pg_sleep(.3))::text,\n",1)
+                        assert "pg_sleep" in query, "claim query layout changed; update the delay injection"
                         thread.start()
                         try:
                             cursor.execute(query,params)
@@ -339,6 +346,139 @@ class RankerClaimDatabaseTest(unittest.TestCase):
         finally:
             engine.dispose()
 
+    def test_unscored_single_scan_matches_lateral(self):
+        with self.admin.cursor() as cur:
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NULL WHERE url=ANY(%s)",
+                        ([self.url(d, i) for d in (1, 2, 4) for i in range(0, 12, 3)],))
+            cur.execute("UPDATE url_state_current_000 SET url_score=3.0 WHERE url=%s", (self.url(2, 3),))
+            cur.execute("UPDATE url_state_current_000 SET first_seen=NOW() WHERE url=%s", (self.url(4, 0),))
+        for batch in (100, 3):
+            conn = self.connection()
+            lateral = self.claim(conn, batch, rescore_ttl_days=0)
+            conn.rollback()  # release the claim's row locks before the second query
+            single = self.claim(conn, batch, rescore_ttl_days=0, unscored_query="single_scan")
+            conn.rollback()
+            hint = self.claim(conn, batch, rescore_ttl_days=0, unscored_query="hint")
+            conn.rollback()
+            if batch == 100:
+                self.assertEqual(sorted(single), sorted(lateral))
+                self.assertEqual(sorted(hint), sorted(lateral))
+                self.assertEqual(len(single), 10)  # 12 NULL rows - 1 manual priority - 1 too young
+            else:
+                # The highest-tier domain fills the batch in both queries.
+                self.assertEqual({r[0].split("/")[-2] for r in single}, {"1"})
+                self.assertEqual({r[0].split("/")[-2] for r in lateral}, {"1"})
+                self.assertEqual({r[0].split("/")[-2] for r in hint}, {"1"})
+
+    def test_hint_uses_the_rescore_index_despite_bad_stats(self):
+        if not self.pg_hint_plan:
+            self.skipTest("pg_hint_plan is not loaded; without it the hint comment has no effect on the plan")
+        # Prod's index definitions; the partial unscored index is empty at ANALYZE time and then filled, so its
+        # stats say ~0 rows (as on prod, 12/03), which made the planner prefer it in every LATERAL loop.
+        with self.admin.cursor() as cur:
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_url_state_current_000_golden_discovery_v1_unscored
+                ON url_state_current_000 (first_seen ASC) WHERE should_crawl = true AND url_score_updated_at IS NULL""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_url_state_current_000_golden_discovery_v2_rescore
+                ON url_state_current_000 (domain_id ASC, url_score_updated_at ASC NULLS FIRST) WHERE should_crawl = true""")
+            cur.execute("ANALYZE url_state_current_000")
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NULL")
+        captured = []
+        class Capture:
+            def execute(self, q, p):
+                captured.append((q, p))
+            def fetchall(self):
+                return []
+        self.ranker(1000, rescore_ttl_days=0, min_age_days=0, unscored_query="hint")._claim_steering_batch(Capture(), 0)
+        q, p = captured[0]
+        with self.connection().cursor() as cur:
+            cur.execute(q.replace("SELECT x.url", "EXPLAIN (COSTS OFF) SELECT x.url", 1), p)
+            plan = "\n".join(r[0] for r in cur.fetchall())
+        self.assertIn("idx_url_state_current_000_golden_discovery_v2_rescore", plan)
+        self.assertNotIn("golden_discovery_v1_unscored", plan)
+
+    def _zero_tier_fixture(self):
+        """Domain 1 (score 4) has 2 NULL rows. Domain 5 (score 0) and domain 6 (no domain_state
+        row) have NULL rows plus a scored, a manual-priority and a too-young row each."""
+        now = datetime.now(timezone.utc)
+        with self.admin.cursor() as cur:
+            cur.execute("UPDATE url_state_current_000 SET url_score_updated_at=NULL WHERE url=ANY(%s)",
+                        ([self.url(1, 0), self.url(1, 1)],))
+            cur.execute("INSERT INTO domain_state VALUES (5, 0, 0.0)")
+            rows = []
+            for d in (5, 6):
+                for i in range(3):   # NULL, eligible; first_seen interleaves the two domains
+                    rows.append((self.url(d, i), d, True, now - timedelta(days=30 - 2 * i - (d - 5)),
+                                 None, None, 1, 0, ""))
+                rows.append((self.url(d, 10), d, True, now - timedelta(days=40), .3, now - timedelta(days=1), 1, 0, ""))
+                rows.append((self.url(d, 11), d, True, now - timedelta(days=40), 3.0, None, 1, 0, ""))
+                rows.append((self.url(d, 12), d, True, now, None, None, 1, 0, ""))
+            execute_values(cur, "INSERT INTO url_state_current_000 VALUES %s", rows)
+        zero_order = sorted([(d, i) for d in (5, 6) for i in range(3)], key=lambda k: -(30 - 2 * k[1] - (k[0] - 5)))
+        return [self.url(d, i) for d, i in zero_order]
+
+    def _score_next(self, kw):
+        """Claim one batch of 100, release the locks, then mark those rows scored."""
+        conn = self.connection()
+        rows = self.claim(conn, 100, **kw)
+        conn.rollback()
+        self._score(rows)
+
+    def _score(self, rows):
+        with self.admin.cursor() as cur:
+            cur.execute("UPDATE url_state_current_000 SET url_score=.5, url_score_updated_at=NOW() WHERE url=ANY(%s)",
+                        ([r[0] for r in rows],))
+
+    def test_unscored_all_domains_scores_zero_tier_after_top_tier(self):
+        zero_order = self._zero_tier_fixture()
+        kw = dict(rescore_ttl_days=0, min_age_days=1, unscored_all_domains=True)
+        for q in ("lateral", "hint", "single_scan"):
+            with self.subTest(unscored_query=q):
+                conn = self.connection()
+                # Stage 1 first: only the domain_score > 0 rows while any are eligible.
+                first = self.claim(conn, 100, unscored_query=q, **kw)
+                conn.rollback()
+                self.assertEqual(sorted(r[0] for r in first), [self.url(1, 0), self.url(1, 1)])
+        self._score_next(kw)
+        # Stage 2: domain_score = 0 and unregistered, oldest first_seen first, gates kept
+        # (no scored, manual-priority or too-young rows).
+        for q in ("lateral", "hint", "single_scan"):
+            with self.subTest(unscored_query=q, stage=2):
+                conn = self.connection()
+                got = self.claim(conn, 100, unscored_query=q, **kw)
+                conn.rollback()
+                self.assertEqual([r[0] for r in got], zero_order)
+                conn = self.connection()
+                self.assertEqual([r[0] for r in self.claim(conn, 4, unscored_query=q, **kw)], zero_order[:4])
+                conn.rollback()
+        self._score_next(kw)
+        conn = self.connection()
+        self.assertEqual(self.claim(conn, 100, **kw), [])
+
+    def test_unscored_without_all_domains_never_reaches_zero_tier(self):
+        # Regression: the original scope stops at domain_score > 0 and leaves these rows NULL forever.
+        self._zero_tier_fixture()
+        kw = dict(rescore_ttl_days=0, min_age_days=1)
+        self._score_next(kw)
+        for q in ("lateral", "hint", "single_scan"):
+            conn = self.connection()
+            self.assertEqual(self.claim(conn, 100, unscored_query=q, **kw), [])
+            conn.rollback()
+        with self.admin.cursor() as cur:
+            cur.execute("""SELECT count(*) FROM url_state_current_000
+                           WHERE domain_id IN (5, 6) AND url_score_updated_at IS NULL""")
+            self.assertEqual(cur.fetchone()[0], 10)
+
+    def test_zero_tier_concurrent_workers_claim_disjoint_rows(self):
+        zero_order = self._zero_tier_fixture()
+        kw = dict(rescore_ttl_days=0, min_age_days=1, unscored_all_domains=True)
+        self._score_next(kw)
+        a, b = self.connection(), self.connection()
+        got_a = [r[0] for r in self.claim(a, 2, **kw)]
+        got_b = [r[0] for r in self.claim(b, 4, **kw)]
+        # b's search sees a's two rows first; SKIP LOCKED leaves it the next two (a partial batch).
+        self.assertEqual(got_a, zero_order[:2])
+        self.assertEqual(got_b, zero_order[2:4])
+
     @unittest.skipUnless(os.environ.get("RANKER_CLAIM_TEST_LARGE"),"set RANKER_CLAIM_TEST_LARGE for 1000-row lock comparison")
     def test_thousand_row_lock_comparison(self):
         self.reset(domains=8,per_domain=2000)
@@ -347,7 +487,8 @@ class RankerClaimDatabaseTest(unittest.TestCase):
         old_locks=self.explicit_lock_count(conn);conn.rollback()
         new=self.claim(conn,1000)
         new_locks=self.explicit_lock_count(conn)
-        self.assertEqual(old,new)
+        # The claim also returns the MGL columns; the legacy query has only the first four.
+        self.assertEqual(old,[r[:4] for r in new])
         self.assertEqual(len(new),1000)
         if self.yugabyte:
             self.assertEqual(old_locks,8000)
