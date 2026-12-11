@@ -27,6 +27,12 @@
 #   STATE_DIR  generated config and saved logs (default ~/bulk-rescore/$NAME)
 #   FORCE=1    start even when preflight.sh finds a problem
 # Stop: docker stop -t 60 $NAME   (graceful; see the runbook for why)
+#
+# Restart: an existing container named $NAME is replaced only when its labels
+# show this script started it for the same STATE_DIR. It is stopped gracefully
+# and removed without -f; if the stop fails or it is still running afterwards,
+# the script exits and leaves it in place. A container from before these labels
+# existed must be stopped and removed by hand once.
 set -euo pipefail
 
 usage() { sed -n '2,13p' "$0" >&2; exit 2; }
@@ -48,6 +54,23 @@ TOTAL=$((FIRST_ID + N))
 
 [[ -f "$REPO/artifacts/$MGL_ARTIFACT" ]] || { echo "missing $REPO/artifacts/$MGL_ARTIFACT" >&2; exit 1; }
 [[ -f "$REPO/containers/scheduler_control/scorer/main.py" ]] || { echo "$REPO is not a WebCrawler checkout" >&2; exit 1; }
+
+OWNER_LABEL=bulk_rescore.runner
+STATE_LABEL=bulk_rescore.state_dir
+OWNER="run_backfill.sh"
+# Refuse a name collision before anything else: never touch a container this
+# runner did not start.
+EXISTING=0
+if docker inspect "$NAME" >/dev/null 2>&1; then
+  EXISTING=1
+  labels=$(docker inspect -f "{{index .Config.Labels \"$OWNER_LABEL\"}}|{{index .Config.Labels \"$STATE_LABEL\"}}" "$NAME") \
+    || { echo "cannot read the labels of existing container $NAME; leaving it in place" >&2; exit 1; }
+  if [[ "$labels" != "$OWNER|$STATE_DIR" ]]; then
+    echo "container $NAME exists but was not started by $OWNER for $STATE_DIR (labels: '$labels');" \
+         "leaving it in place. Stop and remove it by hand, or use another NAME." >&2
+    exit 1
+  fi
+fi
 
 DSN="$DSN" "$HERE/preflight.sh"
 
@@ -95,18 +118,24 @@ stdout_logfile_maxbytes=0
 stderr_logfile_maxbytes=0
 EOF
 
-# Keep the previous run's log before the container is replaced.
-if docker inspect "$NAME" >/dev/null 2>&1; then
+if ((EXISTING)); then
+  # Keep the previous run's log before the container is replaced.
   docker logs "$NAME" > "$STATE_DIR/logs/run_$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1 || true
+  # Graceful stop: supervisord sends TERM and waits, instead of dropping every
+  # DB session at once. Never fall back to a forced removal.
+  docker stop -t 60 "$NAME" >/dev/null \
+    || { echo "docker stop $NAME failed; leaving it in place, nothing started" >&2; exit 1; }
+  running=$(docker inspect -f '{{.State.Running}}' "$NAME") \
+    || { echo "cannot read the state of $NAME after stop; nothing started" >&2; exit 1; }
+  [[ "$running" == "false" ]] \
+    || { echo "$NAME still running after docker stop (Running=$running); nothing started" >&2; exit 1; }
+  docker rm "$NAME" >/dev/null || { echo "docker rm $NAME failed; nothing started" >&2; exit 1; }
 fi
-# Graceful stop first: supervisord sends TERM and waits, instead of dropping
-# every DB session at once.
-docker stop -t 60 "$NAME" >/dev/null 2>&1 || true
-docker rm -f "$NAME" >/dev/null 2>&1 || true
 
 # MGL-only: the legacy artifact path does not exist on purpose, so the ranker
 # logs legacy_scorer.disabled reason=mgl_only and can never write legacy scores.
 docker run -d --name "$NAME" --restart unless-stopped --network host \
+  --label "$OWNER_LABEL=$OWNER" --label "$STATE_LABEL=$STATE_DIR" \
   --log-driver json-file --log-opt max-size=200m --log-opt max-file=5 \
   -v "$REPO":/app:ro -v "$STATE_DIR":/state:ro \
   -e GOLDEN_DISCOVERY_RANKER_V1_ENABLED=true \

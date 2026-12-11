@@ -103,6 +103,15 @@ docker exec -u 0 yugabyte sh -c 'find /data/data/yb-data/tserver/wals -name "wal
   backfill, one node held about 8 k.
 - `preflight.sh` runs the same two checks on the local node. Run it with `FORCE=1`
   to only see the readings; it then always exits 0.
+- A configured check fails closed: with `DSN` set, unreadable connection counts
+  block the start; with `LOKI_URL` set, a Loki timeout, invalid JSON or no
+  `rescore_gate` line blocks it. Only `FORCE=1` starts anyway.
+- `run_backfill.sh` labels its container (`bulk_rescore.runner`,
+  `bulk_rescore.state_dir`) and on restart replaces only a container with its
+  own labels for the same `STATE_DIR`. It stops it with `docker stop -t 60`,
+  removes it without `-f` only after it reports stopped, and exits, leaving the
+  container in place, when the stop fails. A container started before the
+  labels existed must be stopped and removed by hand once.
 - A `PAUSE_MARKER` file (default `~/bulk-rescore/PAUSED`) blocks every start.
   An external guard can create it.
 

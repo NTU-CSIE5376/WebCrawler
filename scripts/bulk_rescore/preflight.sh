@@ -8,10 +8,15 @@
 #                     open-file limit
 #   3. WAL segments   this host's tserver holds >= WAL_MAX (150000) WAL segments
 #   4. connections    the DSN endpoint has >= CONN_MAX_PCT (66) % of
-#                     max_connections in use (needs DSN)
+#                     max_connections in use (needs DSN; skipped when DSN is
+#                     unset)
 #   5. production TTL the production ranker's latest rescore_gate in Loki shows
 #                     rescore_ttl_days > 0 (needs LOKI_URL; prints a warning and
 #                     passes when LOKI_URL is unset)
+#
+# A configured check fails closed: when DSN or LOKI_URL is set but the reading
+# is missing or invalid (query failed, timeout, bad JSON, no rescore_gate line),
+# that is a problem like any other and only FORCE=1 starts anyway.
 #
 # Environment: DSN, LOKI_URL (e.g. http://HOST:3100), LOKI_SELECTOR (default
 # {service="golden_discovery_ranker_v1"}), YB_CONTAINER (default yugabyte),
@@ -67,13 +72,17 @@ else
   problems+=("cannot count WAL segments in $YB_WAL_DIR (got '${wal:-}')")
 fi
 
-# 4. connections on the DSN endpoint
+# 4. connections on the DSN endpoint. conn_checked=1 once the check is
+# configured; from then on a missing or invalid reading is a problem.
+conn_checked=0
 if [[ -n "${PREFLIGHT_CONNS:-}" ]]; then
+  conn_checked=1
   conns="$PREFLIGHT_CONNS"; max_conns="${PREFLIGHT_MAX_CONNS:-}"
 elif [[ -n "${DSN:-}" ]]; then
   # postgresql+psycopg2://USER[:PASS]@HOST:PORT/DB
   re='^[a-z0-9+]+://([^:@/]+)(:[^@]*)?@([^:/]+):([0-9]+)/([^?]+)'
   if [[ "$DSN" =~ $re ]]; then
+    conn_checked=1
     q() { timeout 60 docker exec "$YB_CONTAINER" /home/yugabyte/bin/ysqlsh -h "${BASH_REMATCH[3]}" \
             -p "${BASH_REMATCH[4]}" -U "${BASH_REMATCH[1]}" -d "${BASH_REMATCH[5]}" -tAc "$1" 2>/dev/null; }
     conns=$(q "SELECT count(*) FROM pg_stat_activity") || true
@@ -82,7 +91,7 @@ elif [[ -n "${DSN:-}" ]]; then
     problems+=("cannot parse DSN host/port/user/db")
   fi
 fi
-if [[ -n "${conns:-}${max_conns:-}" ]]; then
+if ((conn_checked)); then
   if is_int "${conns:-}" && is_int "${max_conns:-}" && ((max_conns > 0)); then
     cpct=$((conns * 100 / max_conns))
     ((cpct >= CONN_MAX_PCT)) && problems+=("connections ${cpct}% ($conns/$max_conns) >= ${CONN_MAX_PCT}%")
@@ -92,12 +101,17 @@ if [[ -n "${conns:-}${max_conns:-}" ]]; then
   fi
 fi
 
-# 5. production TTL
+# 5. production TTL. ttl_checked=1 once the check is configured; from then on
+# an empty reading (curl failure or timeout, invalid JSON, no rescore_gate line
+# or no rescore_ttl_days field) is a problem.
+ttl_checked=0
 if [[ -n "${PREFLIGHT_TTL:-}" ]]; then
+  ttl_checked=1
   ttl="$PREFLIGHT_TTL"
 elif [[ -n "${LOKI_URL:-}" ]]; then
+  ttl_checked=1
   now=$(date +%s)
-  ttl=$(curl -sG --max-time 60 "$LOKI_URL/loki/api/v1/query_range" \
+  ttl=$(curl -fsG --max-time 60 "$LOKI_URL/loki/api/v1/query_range" \
       --data-urlencode "query=$LOKI_SELECTOR |= \"rescore_gate\"" \
       --data-urlencode "start=$(( (now - 7 * 86400) ))000000000" --data-urlencode "end=${now}000000000" \
       --data-urlencode "limit=1" --data-urlencode "direction=backward" 2>/dev/null \
@@ -109,7 +123,7 @@ else
   ttl=""
   echo "preflight: WARNING LOKI_URL unset, production rescore_ttl_days not checked; confirm it is 0 by hand" >&2
 fi
-if [[ -n "$ttl" ]]; then
+if ((ttl_checked)); then
   if [[ "$ttl" == "0" ]]; then
     notes+=("prod ttl 0")
   elif is_int "$ttl"; then

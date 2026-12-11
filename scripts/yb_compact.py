@@ -257,6 +257,9 @@ class Runner:
                     verified = ok = finished_since(status.stdout, t0)
                 self.log(event="compacted" if ok else "compact_failed", worker=wid, table=name, table_id=tid,
                          sec=round(dur, 1), rc=rc, verified_by_status=verified, out=out)
+                # Decide under the lock, log after releasing it: log() takes the
+                # same non-reentrant lock.
+                abort = False
                 with self.lock:
                     if ok:
                         with open(done_path, "a") as f:
@@ -265,9 +268,10 @@ class Runner:
                     else:
                         st["fails"] += 1
                         if st["fails"] >= 3:
-                            self.log(event="abort", reason="3 consecutive failures")
-                            st["stop"] = True
-                            return
+                            st["stop"] = abort = True
+                if abort:
+                    self.log(event="abort", worker=wid, reason="3 consecutive failures")
+                    return
                 if a.pilot:
                     st["stop"] = True
                     return
