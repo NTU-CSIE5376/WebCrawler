@@ -384,3 +384,24 @@ docker compose exec scheduler_ingest python scripts/wiki_pageview_inject.py
 docker compose exec scheduler_ingest python scripts/trap_filter_golden_check.py --since 2026-11-01 --out /data/ipc/trap_filter/report
 python scripts/trap_filter_golden_check.py --log-dir ./trap_filter --golden-file golden_urls.csv
 ```
+
+## 6.19 `bulk_rescore/` (`run_backfill.sh`, `preflight.sh`, `lograte.sh`, `progress.py`)
+
+- One-off, operator-run. Rescores the pending rows of `domain_score > 0` domains scored before a cutoff T with the MGL model, using extra ranker workers in a separate container (`rescore_before`; production is not changed).
+- `preflight.sh` (also run by `run_backfill.sh`) is read-only. It refuses to start when the local yb-tserver uses >= 50 % of its fd limit, holds >= 150 k WAL segments, the DSN endpoint has >= 2/3 of `max_connections` in use, or the production ranker's latest `rescore_gate` shows `rescore_ttl_days > 0`. `FORCE=1` reports and continues.
+- `progress.py` is read-only: a 1/2048 hash sample of every shard, per domain_score tier.
+- Order of operations, pitfalls and the cases that need a branch version: [12-bulk-rescore-and-compaction.md](./12-bulk-rescore-and-compaction.md).
+
+```bash
+DSN=... IMAGE=... LOKI_URL=... scripts/bulk_rescore/run_backfill.sh 1 2026-12-01T06:54:00+00:00
+NAME=bulk-rescore scripts/bulk_rescore/lograte.sh 30m
+python scripts/bulk_rescore/progress.py 2026-12-01T06:54:00+00:00 --dsn "$DSN" --out progress.jsonl
+```
+
+## 6.20 `yb_compact.py`
+
+- One-off, operator-run, after a bulk rewrite. Runs `yb-admin compact_table_by_id` over the per-shard index families (default `v1_selection`, `acct_date`, `v2_rescore`; 768 tables). Families are interleaved and shards spread out.
+- Waits on these guards: running full compactions, tserver CPU, local fds, and with `--loki` production DB errors and offerer peek p90.
+- Resumable (`done.txt`). Stop with `touch <work-dir>/STOP`, pause with `PAUSE`. `--dry-run` and `--pilot` first.
+- Details: [12-bulk-rescore-and-compaction.md](./12-bulk-rescore-and-compaction.md#125-index-compaction-after-a-bulk-rewrite).
+
