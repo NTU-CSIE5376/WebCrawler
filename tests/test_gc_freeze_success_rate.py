@@ -41,11 +41,16 @@ def gc(**kw):
     # between the floors: keep the current state either way
     ("japan.travel", 2_000_000, 41_994, 24_098, True, (True, "hysteresis")),
     ("japan.travel unfrozen", 2_000_000, 41_994, 24_098, False, (False, "hysteresis")),
-    # not fetched in the window: no evidence, keep the current state
-    ("allmusic.com", 2_000_000, 0, 0, True, (True, "insufficient_attempts")),
+    # fewer than min_attempts fetches in the window: a frozen domain is unfrozen
+    # (too quiet to cost anything), an unfrozen one is not frozen
+    ("allmusic.com", 2_000_000, 0, 0, True, (False, "low_activity")),
     ("quiet unfrozen", 2_000_000, 0, 150, False, (False, "insufficient_attempts")),
-    # a drained frontier always unfreezes, whatever the success rate
-    ("drained", CAP, 0, 5_000, True, (False, "pending_under_cap")),
+    # a frontier drained by frozen eviction is not a reason to unfreeze (scmp.com-like, 12/11)
+    ("drained", CAP, 0, 5_000, True, (True, "low_success")),
+    ("drained quiet", 243_202, 0, 0, True, (False, "low_activity")),
+    ("drained healthy", 26_469, 27_826, 2_000, True, (False, "healthy")),
+    # an unfrozen domain under the cap is never frozen, whatever its success
+    ("small unfrozen", CAP, 0, 5_000, False, (False, "pending_under_cap")),
 ])
 def test_freeze_decision_on_prod_numbers(name, pending, ok, fail, frozen, want):
     assert gc().freeze_decision(pending, ok, fail, frozen) == want
@@ -58,6 +63,8 @@ def test_freeze_decision_on_prod_numbers(name, pending, ok, fail, frozen, want):
     (149, 51, True, (True, "hysteresis")),
     (0, 200, False, (True, "low_success")),     # exactly min_attempts is judged
     (0, 199, False, (False, "insufficient_attempts")),
+    (0, 199, True, (False, "low_activity")),     # 199 fetches: too few, frozen -> unfreeze
+    (0, 200, True, (True, "low_success")),       # 200: judged, stays frozen
 ])
 def test_freeze_decision_boundaries(ok, fail, frozen, want):
     assert gc().freeze_decision(CAP + 1, ok, fail, frozen) == want
@@ -65,6 +72,49 @@ def test_freeze_decision_boundaries(ok, fail, frozen, want):
 
 def test_min_attempts_zero_still_needs_one_fetch():
     assert gc(freeze_min_attempts=0).freeze_decision(CAP + 1, 0, 0, False) == (False, "insufficient_attempts")
+    assert gc(freeze_min_attempts=0).freeze_decision(CAP + 1, 0, 0, True) == (False, "low_activity")
+
+
+# Prod gc.unfreeze reason=pending_under_cap events, 12/06-12/11 (Loki).
+@pytest.mark.parametrize("pending,ok,fail,want", [
+    (534_050, 395, 5_391, (True, "low_success")),      # spglobal.com, re-frozen on 12/10
+    (819_790, 5_823, 11_545, (True, "low_success")),   # ny.gov
+    (362_449, 34_570, 51_527, (True, "low_success")),  # weebly.com
+    (243_202, 1_099, 77_741, (True, "low_success")),   # akindo-sushiro-job.net
+    (213_114, 107, 4_024, (True, "low_success")),      # scmp.com
+    (795_014, 0, 1_033, (True, "low_success")),        # deezer.com
+    (26_469, 27_826, 9_520, (True, "hysteresis")),     # cambridge.org 0.745
+    (369_462, 31_890, 10_619, (False, "healthy")),     # 0.75019
+    (495_698, 0, 0, (False, "low_activity")),
+    (192_423, 0, 43, (False, "low_activity")),
+])
+def test_prod_pending_under_cap_unfreezes(pending, ok, fail, want):
+    assert gc().freeze_decision(pending, ok, fail, True) == want
+
+
+@pytest.mark.parametrize("pending,ok,fail,frozen,want", [
+    (CAP, 0, 5_000, True, (False, "pending_under_cap")),
+    (0, 0, 0, True, (False, "pending_under_cap")),
+    (CAP + 1, 0, 5_000, True, (True, "low_success")),
+])
+def test_kill_switch_restores_unfreeze_under_cap(pending, ok, fail, frozen, want):
+    assert gc(unfreeze_under_cap=True).freeze_decision(pending, ok, fail, frozen) == want
+
+
+def test_freeze_evict_cycle_no_longer_unfreezes_a_failing_domain():
+    """12/06-12/11 prod cycle: frozen at 1.1M pending, frozen eviction takes it under
+    the cap, and the next pass unfroze it (pending_under_cap) although it kept failing."""
+    db = FakeDB(candidates={7: 1_129_550}, frozen=set(), stats={7: (390, 9_971)})
+    svc = service.FrontierGCService(cfg(), Session=db)
+    assert svc._refresh_freeze(0) == {"froze": 1, "unfroze": 0}
+    db.frozen = {7}
+    for pending, stats in ((534_050, (395, 5_391)), (10, (0, 900))):
+        db.candidates, db.stats = {7: pending}, {7: stats}
+        assert svc._refresh_freeze(0) == {"froze": 0, "unfroze": 0}
+    # once it goes quiet (< 200 fetches in the window) it is let go
+    db.candidates, db.stats = {7: 10}, {7: (0, 150)}
+    assert svc._refresh_freeze(0) == {"froze": 0, "unfroze": 1}
+    assert db.updates == [(7, True), (7, False)]
 
 
 @pytest.mark.parametrize("kw", [
@@ -142,9 +192,9 @@ def test_refresh_applies_only_changes_and_logs_them(caplog):
     svc = service.FrontierGCService(cfg(), Session=db)
     with caplog.at_level(logging.INFO, logger="gc"):
         out = svc._refresh_freeze(0)
-    # 1 healthy -> unfreeze; 2 blocked -> freeze; 3 hysteresis (not frozen) -> no write;
-    # 5 is frozen with pending 0 -> unfreeze. 4 is under cap/2, so not a candidate,
-    # but it is frozen -> candidate -> pending 600k <= cap -> unfreeze.
+    # 1 healthy -> unfreeze; 2 blocked -> freeze; 3 hysteresis (not frozen) -> no write.
+    # 4 (600k, under cap/2, a candidate only because it is frozen) and 5 (pending 0)
+    # have no fetches in the window -> unfreeze (low_activity), not because of the cap.
     assert sorted(db.updates) == [(1, False), (2, True), (4, False), (5, False)]
     assert out == {"froze": 1, "unfroze": 3}
     stats_sql = [(s, p) for s, p in db.executed if "domain_stats_daily" in s]
@@ -156,7 +206,8 @@ def test_refresh_applies_only_changes_and_logs_them(caplog):
     assert set(recs) == {1, 2, 4, 5}
     assert recs[1].event == "gc.unfreeze" and recs[1].reason == "healthy" and recs[1].success == pytest.approx(0.99811, abs=1e-5)
     assert recs[2].event == "gc.freeze" and recs[2].reason == "low_success" and recs[2].fetch_fail == 237_521
-    assert recs[5].reason == "pending_under_cap" and recs[5].success is None
+    assert recs[5].reason == "low_activity" and recs[5].success is None
+    assert recs[4].reason == "low_activity"
     assert all(r.applied and not r.dry_run for r in recs.values())
 
 
@@ -194,12 +245,16 @@ def test_no_candidates_skip_the_stats_read():
 
 
 KEYS = ("GC_FREEZE_BY_SUCCESS_RATE", "GC_FREEZE_WINDOW_DAYS", "GC_FREEZE_SUCCESS_FLOOR",
-        "GC_UNFREEZE_SUCCESS_FLOOR", "GC_FREEZE_MIN_ATTEMPTS", "GC_FREEZE_DRY_RUN")
+        "GC_UNFREEZE_SUCCESS_FLOOR", "GC_FREEZE_MIN_ATTEMPTS", "GC_FREEZE_DRY_RUN",
+        "GC_UNFREEZE_ON_PENDING_UNDER_CAP")
 
 
 @pytest.mark.parametrize("env,yaml,want", [
     ({}, {}, dict(freeze_by_success_rate=True, freeze_window_days=7, freeze_success_floor=0.5,
-                  unfreeze_success_floor=0.75, freeze_min_attempts=200, freeze_dry_run=False)),
+                  unfreeze_success_floor=0.75, freeze_min_attempts=200, freeze_dry_run=False,
+                  unfreeze_under_cap=False)),
+    ({"GC_UNFREEZE_ON_PENDING_UNDER_CAP": "true"}, {}, dict(unfreeze_under_cap=True)),
+    ({}, {"unfreeze_under_cap": True}, dict(unfreeze_under_cap=True)),
     ({}, {"freeze_by_success_rate": False, "freeze_window_days": 1, "freeze_dry_run": True},
      dict(freeze_by_success_rate=False, freeze_window_days=1, freeze_dry_run=True)),
     ({"GC_FREEZE_BY_SUCCESS_RATE": "false", "GC_FREEZE_DRY_RUN": "1"}, {},
@@ -227,6 +282,7 @@ def test_startup_log_names_the_rule(caplog, on, event):
         gc_main.log_freeze_rule(cfg(freeze_by_success_rate=on, freeze_dry_run=True))
     rec = [r for r in caplog.records if getattr(r, "event", "") == event][0]
     assert rec.dry_run is True and rec.window_days == 7 and rec.min_attempts == 200
+    assert rec.unfreeze_under_cap is False
 
 
 @unittest.skipUnless(os.environ.get("GC_TEST_DSN"), "set GC_TEST_DSN")
@@ -273,9 +329,10 @@ class FreezeRuleDatabaseTest(unittest.TestCase):
     CASES = {
         1: (True, 150, [(0, 300, 2), (3, 200, 3)]),          # healthy, big frontier -> unfreeze
         2: (False, 150, [(1, 0, 900)]),                       # blocked -> freeze
-        3: (True, 150, [(30, 5000, 0)]),                      # only old stats -> keep frozen
+        3: (True, 150, [(30, 5000, 0)]),                      # only old stats -> quiet -> unfreeze
         4: (False, 150, [(2, 300, 200)]),                     # 0.6 -> keep unfrozen
-        5: (True, 10, [(0, 0, 500)]),                         # drained -> unfreeze
+        5: (True, 10, [(0, 0, 500)]),                         # drained but failing -> stays frozen
+        9: (True, 10, [(1, 0, 150)]),                         # drained and quiet -> unfreeze
         6: (True, 150, [(10, 0, 1000), (1, 300, 0)]),         # old failures fall out of the window
         7: (False, 150, [(6, 0, 300)]),                       # day 6 is inside a 7-day window -> freeze
         8: (False, 150, [(7, 0, 300)]),                       # day 7 is outside -> no evidence
@@ -305,8 +362,8 @@ class FreezeRuleDatabaseTest(unittest.TestCase):
 
     def test_success_rate_rule(self):
         out = self.svc()._refresh_freeze(0)
-        self.assertEqual(self.frozen(), [2, 3, 7])
-        self.assertEqual(out, {"froze": 2, "unfroze": 3})
+        self.assertEqual(self.frozen(), [2, 5, 7])
+        self.assertEqual(out, {"froze": 2, "unfroze": 4})
 
     def test_dry_run_writes_nothing(self):
         before = self.frozen()

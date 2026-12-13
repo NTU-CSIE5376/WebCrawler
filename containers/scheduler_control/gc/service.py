@@ -53,9 +53,13 @@ class FrontierGCConfig:
     frozen_evict_max_rows_per_shard: int = 0
     # Freeze rule. True: freeze on the recent fetch success rate,
     # ok / (ok + fail) from domain_stats_daily over the last
-    # freeze_window_days days (today included):
-    #   pending <= frontier_cap                    -> unfreeze (pending_under_cap)
-    #   ok + fail < freeze_min_attempts            -> keep     (insufficient_attempts)
+    # freeze_window_days days (today included). pending > frontier_cap is what
+    # makes an unfrozen domain eligible for freezing; a small frontier is not a
+    # reason to unfreeze, because a frozen domain's frontier shrinks by design
+    # (no new links, frozen eviction):
+    #   not frozen and pending <= frontier_cap     -> keep     (pending_under_cap)
+    #   ok + fail < freeze_min_attempts            -> unfreeze (low_activity) if frozen,
+    #                                                 else keep (insufficient_attempts)
     #   success < freeze_success_floor             -> freeze   (low_success)
     #   success >= unfreeze_success_floor          -> unfreeze (healthy)
     #   otherwise                                  -> keep     (hysteresis)
@@ -70,6 +74,12 @@ class FrontierGCConfig:
     freeze_min_attempts: int = 200
     # Log the freeze/unfreeze decisions without writing domain_state.
     freeze_dry_run: bool = False
+    # Kill switch for the cap part of the rule above: True restores the
+    # previous behaviour, where any frozen domain with pending <= frontier_cap
+    # is unfrozen (pending_under_cap) whatever its success rate. With frozen
+    # eviction that unfreezes failing domains as soon as eviction brings them
+    # under the cap.
+    unfreeze_under_cap: bool = False
 
 
 class FrontierGCService:
@@ -98,7 +108,7 @@ class FrontierGCService:
     def _candidate_domains(self, shard_id: int) -> tuple[set[int], set[int]]:
         """Domains worth an exact re-check: those that look oversized in a cheap
         sample (estimated pending over half the cap, leaving noise headroom),
-        plus every currently frozen domain so drained ones can be unfrozen.
+        plus every currently frozen domain so it can be re-judged.
         Returns (candidates, currently frozen)."""
         tcur = self._tcur(shard_id)
         # YSQL does not support TABLESAMPLE, so this is an exact count instead
@@ -147,11 +157,16 @@ class FrontierGCService:
 
     def freeze_decision(self, pending: int, ok: int, fail: int, frozen: bool) -> tuple[bool, str]:
         """Target discovery_frozen and the reason, for the success-rate rule."""
-        if pending <= self.cfg.frontier_cap:
+        if pending <= self.cfg.frontier_cap and (not frozen or self.cfg.unfreeze_under_cap):
             return False, "pending_under_cap"
         attempts = ok + fail
         if attempts < self.cfg.freeze_min_attempts or attempts == 0:
-            return frozen, "insufficient_attempts"
+            # Too few fetches to judge. A frozen domain this quiet costs the
+            # system next to nothing, so let it collect links again; if it grows
+            # past the cap and fails, it is frozen again on evidence.
+            if frozen:
+                return False, "low_activity"
+            return False, "insufficient_attempts"
         success = ok / attempts
         if success < self.cfg.freeze_success_floor:
             return True, "low_success"

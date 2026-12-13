@@ -85,6 +85,7 @@ def freeze_config_from(gc: dict) -> dict:
         "unfreeze_success_floor": num("GC_UNFREEZE_SUCCESS_FLOOR", "unfreeze_success_floor", 0.75, float),
         "freeze_min_attempts": num("GC_FREEZE_MIN_ATTEMPTS", "freeze_min_attempts", 200, int),
         "freeze_dry_run": flag("GC_FREEZE_DRY_RUN", "freeze_dry_run", False),
+        "unfreeze_under_cap": flag("GC_UNFREEZE_ON_PENDING_UNDER_CAP", "unfreeze_under_cap", False),
     }
 
 
@@ -97,7 +98,8 @@ def log_freeze_rule(cfg: FrontierGCConfig) -> None:
                "freeze_success_floor": cfg.freeze_success_floor,
                "unfreeze_success_floor": cfg.unfreeze_success_floor,
                "min_attempts": cfg.freeze_min_attempts,
-               "frontier_cap": cfg.frontier_cap, "yield_floor": cfg.yield_floor},
+               "frontier_cap": cfg.frontier_cap, "yield_floor": cfg.yield_floor,
+               "unfreeze_under_cap": cfg.unfreeze_under_cap},
     )
 
 
