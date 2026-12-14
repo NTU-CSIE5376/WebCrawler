@@ -15,7 +15,7 @@ router:
   # (ROUTER_MAX_SAME_DOMAIN_OUTLINKS=0 is the kill switch);
   # ROUTER_SAME_DOMAIN_CAP_ROUTERS (e.g. "4") limits it to a subset of routers.
   max_same_domain_outlinks: 2000
-  same_domain_cap_routers: []
+  same_domain_cap_routers: [4]
 
   # Pin top-traffic domains 32 apart so each lands on a distinct ingestor.
   # eTLD+1 overrides are also the fallback shard for non-whitelisted
