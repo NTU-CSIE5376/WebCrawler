@@ -464,7 +464,7 @@ class HtmlSpider(scrapy.Spider):
         domain = None
         try:
             url = canonicalize_url(url)
-            domain = self._extract_domain(url)
+            domain = domain_of(url)
         except Exception:
             pass
         fail_reason = f"ParseError {type(exc).__name__}"

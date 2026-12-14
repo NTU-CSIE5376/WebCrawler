@@ -1,4 +1,3 @@
-import asyncio
 """parse() must release its domain exactly once, even when parsing fails.
 
 Regression for 12/13: a zh.wikipedia page with an href that Scrapy's
@@ -6,12 +5,14 @@ LinkExtractor cannot resolve raised ValueError inside parse(). The domain was
 never released, so _domain_pending kept it forever and its later queue files
 were never loaded.
 """
+import asyncio
 import json
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+import tldextract
 from scrapy.http import HtmlResponse, Request, TextResponse
 from scrapy.linkextractors import LinkExtractor
 from scrapy.utils.test import get_crawler
@@ -45,6 +46,7 @@ def page(extra="", url=WIKI, domain_id=1944, content_type="text/html; charset=ut
 
 @pytest.fixture
 def spider(tmp_path, monkeypatch):
+    monkeypatch.setattr(tldextract, "extract", tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None))
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
     queue_dir = tmp_path / "url_queue" / "crawler_00"
     queue_dir.mkdir(parents=True)
