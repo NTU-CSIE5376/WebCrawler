@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+from libs.ipc.parquet import ParquetBatchWriter, read_routed_records
 from containers.scheduler_ingest.router import service as router_service
 from containers.scheduler_ingest.router.service import (
     RouterConfig,
@@ -134,7 +135,7 @@ def _make_service(tmp: Path, cap: int, split_subdomains=frozenset()) -> RouterSe
     svc.stats = _NullStats()
     svc._domain_cache = {}
     svc._domain_cache_born = 0.0
-    svc._made_dirs = set()
+    svc.parquet_writer = ParquetBatchWriter(cfg.router_id)
     svc._parent_url_score = lambda sess, shard_id, src_url: 0.25
     svc._domain_cache_for_folder = lambda: {}
     return svc
@@ -148,10 +149,9 @@ def _route(svc: RouterService, tmp: Path, page: dict):
     with patch.object(router_service, "DomainResolver", _FakeResolver):
         svc.process_folder(folder)
     content, discovery = [], []
-    for f in sorted(tmp.glob("ingestor_*/**/*.jsonl")):
-        for line in f.read_text().splitlines():
-            rec = json.loads(line)
-            (content if "content_hash" in rec else discovery).append(rec)
+    for bucket in sorted(tmp.glob("ingestor_*/*/*")):
+        content.extend(read_routed_records(bucket, "content"))
+        discovery.extend(read_routed_records(bucket, "discovery"))
     return content, discovery
 
 
