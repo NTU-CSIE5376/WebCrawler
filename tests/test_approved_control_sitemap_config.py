@@ -7,7 +7,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTROL = ROOT / "containers/scheduler_control/config/control.yaml"
-SITEMAP = ROOT / "containers/sitemap_patroller/config/sitemap.yaml"
 
 
 def test_supervisor_workers_match_scorer_configuration():
@@ -119,23 +118,3 @@ def test_scorer_fallback_query_kill_switch_restores_single_scan(monkeypatch):
 
     assert loaded["config"].unscored_query == "hint"
     assert loaded["config"].unscored_fallback_query == "single_scan"
-
-
-def test_patrol_loads_approved_cadence_without_database_access(monkeypatch):
-    from containers.sitemap_patroller.patrol import main
-
-    def load_config(path):
-        source = Path(path)
-        if str(source).startswith("/app/"):
-            source = ROOT / source.relative_to("/app")
-        return yaml.safe_load(source.read_text())
-
-    monkeypatch.setattr(main, "load_yaml", load_config)
-    monkeypatch.setattr(main.psycopg2, "connect", lambda dsn: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(main, "load_sharding_config", lambda path, conn: ({}, set()))
-
-    cfg, loop_interval = main._load_config(str(SITEMAP))
-
-    assert (cfg.batch_limit, cfg.global_delay_sec, loop_interval) == (1000, 0.5, 60)
-    assert cfg.per_domain_cooldown_sec == 60
-    assert cfg.due_interval_hours == 24

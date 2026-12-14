@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 import yaml
 
+ROOT = Path(__file__).resolve().parents[3]
+SITEMAP = ROOT / "containers/sitemap_patroller/config/sitemap.yaml"
 INGEST = Path(__file__).resolve().parents[1] / "config/ingest.yaml"
 
 
@@ -46,3 +48,23 @@ def test_ingest_kill_switch_turns_mgl_v2_off(monkeypatch):
     assert "mgl_path" not in loaded
     assert v2 is None
     assert rescore_existing is False
+
+
+def test_patrol_loads_approved_cadence_without_database_access(monkeypatch):
+    from containers.sitemap_patroller.patrol import main
+
+    def load_config(path):
+        source = Path(path)
+        if str(source).startswith("/app/"):
+            source = ROOT / source.relative_to("/app")
+        return yaml.safe_load(source.read_text())
+
+    monkeypatch.setattr(main, "load_yaml", load_config)
+    monkeypatch.setattr(main.psycopg2, "connect", lambda dsn: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(main, "load_sharding_config", lambda path, conn: ({}, set()))
+
+    cfg, loop_interval = main._load_config(str(SITEMAP))
+
+    assert (cfg.batch_limit, cfg.global_delay_sec, loop_interval) == (1000, 0.5, 60)
+    assert cfg.per_domain_cooldown_sec == 60
+    assert cfg.due_interval_hours == 24
