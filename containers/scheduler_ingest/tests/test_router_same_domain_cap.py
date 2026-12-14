@@ -223,3 +223,15 @@ class ProcessFolderCapTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StartupLogTest(unittest.TestCase):
+    def test_init_logs_cap_state(self):
+        for cap, enabled in ((0, False), (2000, True)):
+            with tempfile.TemporaryDirectory() as d, self.assertLogs("router", "INFO") as logs:
+                svc_cfg = _make_service(Path(d), cap).cfg
+                RouterService(svc_cfg).engine.dispose()
+            recs = [r for r in logs.records if getattr(r, "event", None) == "route.outlink_cap_config"]
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0].same_domain_cap_enabled, enabled)
+            self.assertEqual(recs[0].max_same_domain_outlinks, cap)

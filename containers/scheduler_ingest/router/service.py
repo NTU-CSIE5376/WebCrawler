@@ -140,6 +140,13 @@ class RouterService:
         self._domain_cache: Dict[str, tuple[int, float]] = {}
         self._domain_cache_born = time.monotonic()
         self._made_dirs: Set[Path] = set()
+        cap = self.cfg.max_same_domain_outlinks
+        logger.info(
+            "route.outlink_cap_config",
+            extra={"event": "route.outlink_cap_config",
+                   "same_domain_cap_enabled": cap > 0,
+                   "max_same_domain_outlinks": cap},
+        )
 
     def _out_dir(self, ingestor_id: int) -> Path:
         base = Path(self.cfg.ingestor_dir_template.format(id=ingestor_id))
