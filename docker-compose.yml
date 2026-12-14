@@ -123,6 +123,9 @@ services:
       - /data/ipc:/data/ipc
     environment:
       - GOLDEN_DISCOVERY_RANKER_V1_INGEST_INLINE_ENABLED=true
+      # Router same-domain outlink cap; empty = use ingest.yaml (default off).
+      - ROUTER_MAX_SAME_DOMAIN_OUTLINKS=${ROUTER_MAX_SAME_DOMAIN_OUTLINKS:-}
+      - ROUTER_SAME_DOMAIN_CAP_ROUTERS=${ROUTER_SAME_DOMAIN_CAP_ROUTERS:-}
     logging: *loki-logging
 
   crawler:

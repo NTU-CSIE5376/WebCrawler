@@ -47,6 +47,12 @@ MANUAL_PRIORITY_MAX = 2.0
 DOMAIN_CACHE_TTL_SEC = 3600.0
 DOMAIN_CACHE_MAX = 200_000
 
+# Same-domain outlink cap. 0 = off (default). Env overrides YAML so the cap can
+# be switched on or off without a rebuild; the routers env limits it to a
+# canary subset (comma-separated router ids, empty = every router).
+ENV_MAX_SAME_DOMAIN_OUTLINKS = "ROUTER_MAX_SAME_DOMAIN_OUTLINKS"
+ENV_SAME_DOMAIN_CAP_ROUTERS = "ROUTER_SAME_DOMAIN_CAP_ROUTERS"
+
 
 def _priority_fields(link: Dict[str, Any]) -> Dict[str, Any]:
     """url_priority / source for a crawler outlink that carries a priority;
@@ -57,6 +63,24 @@ def _priority_fields(link: Dict[str, Any]) -> Dict[str, Any]:
     if not MANUAL_PRIORITY_MIN < priority <= MANUAL_PRIORITY_MAX:
         return {}
     return {"url_priority": float(priority), "source": SOURCE_YOUTUBE_CHANNEL}
+
+
+def same_domain_over_cap(link_domains, src_domain: str, cap: int) -> list[bool]:
+    """For each outlink (given by its domain_key), whether it is over the
+    same-domain cap: True for the (cap+1)-th and later links whose domain equals
+    the page's own domain, in page order. Links to other domains are never
+    capped. cap <= 0 disables the cap (all False)."""
+    if cap <= 0:
+        return [False] * len(link_domains)
+    out = []
+    seen = 0
+    for d in link_domains:
+        if d == src_domain:
+            seen += 1
+            out.append(seen > cap)
+        else:
+            out.append(False)
+    return out
 
 
 def sha1_hex(s: str) -> str:
@@ -81,6 +105,10 @@ class RouterConfig:
     split_subdomains: Set[str]
 
     postgres_dsn: str
+
+    # Max same-domain outlinks per page that become discovery records; links
+    # past it stay in the page's outlinks but are not routed. 0 = off.
+    max_same_domain_outlinks: int = 0
 
 
 class RouterService:
@@ -166,6 +194,9 @@ class RouterService:
         record_cnt = 0
         records = 0
         links = 0
+        # Same-domain outlinks over the cap (not routed), and pages that hit it.
+        capped_links = 0
+        capped_pages = 0
 
         domain_cache = self._domain_cache_for_folder()
 
@@ -223,11 +254,17 @@ class RouterService:
                                 domain_resolver.batch_ensure_and_get(
                                     {d: sid for _, d, sid, _ in routed}
                                 )
+                                over_cap = same_domain_over_cap(
+                                    [d for _, d, _, _ in routed], domain,
+                                    self.cfg.max_same_domain_outlinks,
+                                )
+                                rec_capped = sum(over_cap)
                                 new_outlinks = []
-                                for link, link_domain, link_shard, link_ingestor in routed:
+                                for (link, link_domain, link_shard, link_ingestor), capped in zip(routed, over_cap):
                                     l = self._process_link(
                                         domain_resolver, link, src_url, domain, parent_page_score,
                                         link_domain, link_shard, link_ingestor, pending,
+                                        emit_discovery=not capped,
                                     )
                                     if l:
                                         new_outlinks.append(l)
@@ -255,7 +292,21 @@ class RouterService:
                         pending[ingestor_id].append(out)
                         self._flush(pending)
                         records += 1
-                        links += len(new_outlinks)
+                        links += len(new_outlinks) - rec_capped
+                        if rec_capped:
+                            capped_links += rec_capped
+                            capped_pages += 1
+                            logger.info(
+                                "route.outlinks_capped",
+                                extra={
+                                    "event": "route.outlinks_capped",
+                                    "url": src_url,
+                                    "domain": domain,
+                                    "outlinks": len(routed),
+                                    "capped": rec_capped,
+                                    "cap": self.cfg.max_same_domain_outlinks,
+                                },
+                            )
                         break # success
 
                     except (OperationalError, InterfaceError) as e:
@@ -310,6 +361,8 @@ class RouterService:
                 "errors": error,
                 "records": records,
                 "links": links,
+                "same_domain_capped_links": capped_links,
+                "same_domain_capped_pages": capped_pages,
                 "duration_s": duration,
             },
         )
@@ -356,7 +409,11 @@ class RouterService:
         shard_id: int,
         ingestor_id: int,
         pending: Dict[int, list],
+        emit_discovery: bool = True,
     ) -> Optional[Dict[str, Any]]:
+        """Build the discovery record for one outlink (unless emit_discovery is
+        False, i.e. the link is over the same-domain cap) and return the entry
+        kept in the page's own outlinks list."""
         url = link.get("url")
         anchor = link.get("anchor")
         if not url:
@@ -364,6 +421,8 @@ class RouterService:
 
         try:
             domain_id, domain_score = domain_resolver.ensure_and_get(domain, shard_id)
+            if not emit_discovery:
+                return {"url": url, "domain_id": domain_id, "anchor": anchor}
             out = build_new_link_record(
                 url=url,
                 shard_id=shard_id,
@@ -418,4 +477,29 @@ def load_router_config(path: str, router_id: int) -> RouterConfig:
         domain_overrides=overrides,
         split_subdomains=split_subdomains,
         postgres_dsn=dsn,
+        max_same_domain_outlinks=resolve_same_domain_cap(r, router_id),
     )
+
+
+def resolve_same_domain_cap(router_raw: Dict[str, Any], router_id: int, env=None) -> int:
+    """Effective same-domain outlink cap for this router (0 = off).
+
+    ROUTER_MAX_SAME_DOMAIN_OUTLINKS overrides router.max_same_domain_outlinks;
+    ROUTER_SAME_DOMAIN_CAP_ROUTERS overrides router.same_domain_cap_routers
+    (comma-separated ids / YAML list; empty list = all routers). Unset or empty
+    env values fall back to YAML, since compose passes unset vars through as
+    "". A router outside the list gets 0. Negative or non-integer values raise
+    at startup."""
+    env = os.environ if env is None else env
+    raw_cap = env.get(ENV_MAX_SAME_DOMAIN_OUTLINKS)
+    cap = int(raw_cap) if raw_cap not in (None, "") else int(router_raw.get("max_same_domain_outlinks", 0) or 0)
+    if cap < 0:
+        raise ValueError(f"max_same_domain_outlinks must be >= 0, got {cap}")
+    raw_routers = env.get(ENV_SAME_DOMAIN_CAP_ROUTERS)
+    if raw_routers not in (None, ""):
+        routers = [int(x) for x in raw_routers.split(",") if x.strip()]
+    else:
+        routers = [int(x) for x in (router_raw.get("same_domain_cap_routers") or [])]
+    if routers and router_id not in routers:
+        return 0
+    return cap

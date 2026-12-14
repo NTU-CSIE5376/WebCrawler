@@ -1,6 +1,7 @@
 from __future__ import annotations
 import time
 import argparse
+import logging
 import signal
 from libs.ipc.folder_reader import Progress, FolderReader
 from libs.obslog import configure as configure_logging
@@ -25,6 +26,13 @@ def main():
     configure_logging(service="router", worker_id=router_id)
     cfg = load_router_config(args.config, router_id)
     svc = RouterService(cfg)
+    cap = cfg.max_same_domain_outlinks
+    logging.getLogger("router").info(
+        "route.outlink_cap_config",
+        extra={"event": "route.outlink_cap_config",
+               "same_domain_cap_enabled": cap > 0,
+               "max_same_domain_outlinks": cap},
+    )
 
     prog = Progress(cfg.progress_template.format(id=router_id))
 
