@@ -8,6 +8,15 @@ router:
   num_shards: 256
   shards_per_ingestor: 16
 
+  # Same-domain outlink cap: per crawled page, only the first N outlinks to the
+  # page's own domain (domain_key) become discovery records; later ones stay in
+  # the page's outlinks but are not routed. Links to other domains are never
+  # capped. 0 = off. Env ROUTER_MAX_SAME_DOMAIN_OUTLINKS overrides
+  # (ROUTER_MAX_SAME_DOMAIN_OUTLINKS=0 is the kill switch);
+  # ROUTER_SAME_DOMAIN_CAP_ROUTERS (e.g. "4") limits it to a subset of routers.
+  max_same_domain_outlinks: 2000
+  same_domain_cap_routers: [4]
+
   # Pin top-traffic domains 32 apart so each lands on a distinct ingestor.
   # eTLD+1 overrides are also the fallback shard for non-whitelisted
   # subdomains (whitelist lives in DB table shard_split_subdomain).
