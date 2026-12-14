@@ -10,11 +10,11 @@ from email.utils import parsedate_to_datetime
 import scrapy
 from scrapy import signals
 from scrapy.exceptions import DontCloseSpider, IgnoreRequest
-from scrapy.linkextractors import LinkExtractor
 from scrapy.spidermiddlewares.httperror import HttpError
 from twisted.internet import task as twisted_task
 
 from crawler.items import PageItem
+from crawler.link_extraction import TolerantLinkExtractor
 from crawler.queue_consumer import QueueConsumer
 from crawler.middlewares.youtube import normalize_youtube_url
 from crawler.manual_bulk_crawls import ManualBulkCrawlConsumer
@@ -59,7 +59,7 @@ class HtmlSpider(scrapy.Spider):
         qtpl = crawler.settings["URL_QUEUE_TEMPLATE"]
         spider.queue = QueueConsumer(queue_dir=qtpl.format(id=spider.crawler_id))
         spider.manual_bulk_crawls = ManualBulkCrawlConsumer(spider)
-        spider.link_extractor = LinkExtractor(canonicalize=True)
+        spider.link_extractor = TolerantLinkExtractor(canonicalize=True)
 
         spider.domain_low_watermark = max(
             0, crawler.settings.getint("IPC_DOMAIN_LOW_WATERMARK", 10)
@@ -317,6 +317,7 @@ class HtmlSpider(scrapy.Spider):
                 "autothrottle_max_delay": settings.getfloat(
                     "AUTOTHROTTLE_MAX_DELAY", 0.0
                 ),
+                "link_extractor": type(self.link_extractor).__name__,
             },
         )
         self._set_inflight_stats()
@@ -402,16 +403,64 @@ class HtmlSpider(scrapy.Spider):
 
 
     def parse(self, response):
-        url = canonicalize_url(response.url)
-        source_url = response.meta.get("source_url", response.url)
+        # Every owned response must release its domain exactly once. If the
+        # release is skipped, _domain_pending never drops to 0 and the domain
+        # is excluded from top-up forever. Scrapy does not call errback for an
+        # exception raised here, so build the item first and release in finally.
         track_domain_id = response.meta.get("_track_domain_id", 0)
+        reason = "parse"
+        try:
+            item, reason = self._page_item(response)
+        except Exception as exc:
+            reason = "parse_error"
+            item = self._parse_error_item(response, exc)
+        finally:
+            self._finish_owned_request(reason=reason, domain_id=track_domain_id)
+        yield item
+
+    def _parse_error_item(self, response, exc: Exception) -> PageItem:
+        url = response.url
+        domain = None
+        try:
+            url = canonicalize_url(url)
+            domain = self._extract_domain(url)
+        except Exception:
+            pass
+        fail_reason = f"ParseError {type(exc).__name__}"
+        logger.error(
+            "parse.failed",
+            exc_info=exc,
+            extra={
+                "event": "parse.failed",
+                "url": url,
+                "domain": host_of(url),
+                "fail_reason": fail_reason,
+            },
+        )
+        return PageItem(
+            url=url,
+            domain=domain,
+            fail_reason=fail_reason,
+            content=None,
+            outlinks=[],
+            title=None,
+            hreflang_count=0,
+            has_json_ld=False,
+            last_modified=None,
+            etag=None,
+            cache_control=None,
+            is_redirect=bool(response.meta.get("redirect_times")),
+            redirect_hop_count=int(response.meta.get("redirect_times") or 0),
+        )
+
+    def _page_item(self, response) -> tuple[PageItem, str]:
+        url = canonicalize_url(response.url)
         fetched_url = canonicalize_url(response.url)
         domain = self._extract_domain(fetched_url)
 
         ctype = response.headers.get("Content-Type", b"").decode().lower()
         if not any(t in ctype for t in ACCEPTED_CONTENT_TYPES):
-            self._finish_owned_request(reason="non_html", domain_id=track_domain_id)
-            yield PageItem(
+            return PageItem(
                 url=url,
                 domain=domain,
                 fail_reason="NonHTML content-type",
@@ -421,8 +470,7 @@ class HtmlSpider(scrapy.Spider):
                 hreflang_count=0,
                 has_json_ld=False,
                 **self._response_metadata(response),
-            )
-            return
+            ), "non_html"
 
         outlinks = []
         seen_urls: set[str] = set()
@@ -447,8 +495,7 @@ class HtmlSpider(scrapy.Spider):
         ))
         has_json_ld = bool(response.xpath('//script[@type="application/ld+json"]'))
 
-        self._finish_owned_request(reason="parse", domain_id=track_domain_id)
-        yield PageItem(
+        return PageItem(
             url=url,
             domain=domain,
             fail_reason=None,
@@ -458,7 +505,7 @@ class HtmlSpider(scrapy.Spider):
             hreflang_count=hreflang_count,
             has_json_ld=has_json_ld,
             **self._response_metadata(response),
-        )
+        ), "parse"
 
     def errback(self, failure):
         url = canonicalize_url(failure.request.url)
