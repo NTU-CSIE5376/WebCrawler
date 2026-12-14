@@ -128,12 +128,8 @@ async def run(root):
         spider._set_inflight_stats = Mock()
         spider._maybe_top_up = Mock()
         pool._executor.submit = Mock(side_effect=RuntimeError("test pool failure"))
-        try:
-            await spider.parse(responses[0])
-        except RuntimeError as exc:
-            assert str(exc) == "test pool failure"
-        else:
-            raise AssertionError("Submission failure was swallowed")
+        (item,) = await spider.parse(responses[0])
+        assert item["fail_reason"] == "ParseError RuntimeError"
         assert spider._finish_owned_request.call_count == 1
         assert not spider._domain_pending
         assert pool.inflight == 0
