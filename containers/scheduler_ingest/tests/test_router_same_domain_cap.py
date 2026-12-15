@@ -52,6 +52,11 @@ class ResolveCapTest(unittest.TestCase):
         self.assertEqual(resolve_same_domain_cap(raw, 4, env={"ROUTER_MAX_SAME_DOMAIN_OUTLINKS": "0"}), 0)
         self.assertEqual(resolve_same_domain_cap({}, 4, env={"ROUTER_MAX_SAME_DOMAIN_OUTLINKS": "2000"}), 2000)
 
+    def test_uses_process_environment_when_no_override_is_supplied(self):
+        with patch.dict("os.environ", {"ROUTER_MAX_SAME_DOMAIN_OUTLINKS": "20",
+                                       "ROUTER_SAME_DOMAIN_CAP_ROUTERS": ""}):
+            self.assertEqual(resolve_same_domain_cap({}, 4), 20)
+
     def test_canary_router_list(self):
         env = {"ROUTER_MAX_SAME_DOMAIN_OUTLINKS": "2000", "ROUTER_SAME_DOMAIN_CAP_ROUTERS": "4,7"}
         self.assertEqual(resolve_same_domain_cap({}, 4, env=env), 2000)
