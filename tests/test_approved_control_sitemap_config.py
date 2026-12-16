@@ -93,6 +93,7 @@ def test_scorer_starts_approved_model_without_private_model_overrides(monkeypatc
     assert loaded["config"].score_change_min_dlogit == 0.1
     assert loaded["config"].unscored_query == "hint"
     assert loaded["config"].unscored_fallback_minutes == 60
+    assert loaded["config"].unscored_fallback_query == "first_seen"
     assert loaded["config"].unscored_all_domains is True
     assert loaded["fallback"] is v1.score_many
     assert loaded["scorer"] is v2
@@ -112,6 +113,13 @@ def test_scorer_kill_switches_restore_legacy_scoring(monkeypatch):
     assert loaded["scorer"] is v2
     assert (loaded["config"].rescore_ttl_days, loaded["config"].min_age_days) == (5, 3)
     assert loaded["config"].unscored_query == "lateral"
+
+
+def test_scorer_fallback_query_kill_switch_restores_single_scan(monkeypatch):
+    loaded, _, _ = _run_scorer_with_tracked_config(monkeypatch, {"UNSCORED_FALLBACK_QUERY": "single_scan"})
+
+    assert loaded["config"].unscored_query == "hint"
+    assert loaded["config"].unscored_fallback_query == "single_scan"
 
 
 def _load_ingest_scorers_from_tracked_config(monkeypatch, extra_env=None):

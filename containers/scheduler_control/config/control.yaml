@@ -193,14 +193,20 @@ golden_discovery_ranker_v1:
   # rescore_before: "2026-12-01T00:00:00+00:00"
   score_change_min_dlogit: 0.1
   # unscored_only mode (rescore_ttl_days 0, no rescore_before). Code defaults are
-  # lateral / 60 / false; see GoldenDiscoveryRankerConfig in scorer/service.py.
+  # lateral / 60 / single_scan / false; see GoldenDiscoveryRankerConfig in scorer/service.py.
   #   unscored_query: "hint" pins the per-domain LATERAL search to the rescore
   #     index with pg_hint_plan; a statement timeout switches that shard to
-  #     "single_scan" for unscored_fallback_minutes. "lateral" is the kill switch.
+  #     unscored_fallback_query for unscored_fallback_minutes. "lateral" is the kill switch.
   #     Env: GOLDEN_DISCOVERY_RANKER_V1_UNSCORED_QUERY.
+  #   unscored_fallback_query: "first_seen" reads the shard's oldest never-scored
+  #     rows (any domain) and stops after one batch, so a large NULL backlog in one
+  #     domain still drains (12/15 shard 62: hint and single_scan both > 30 s).
+  #     "single_scan" is the previous fallback (kill switch).
+  #     Env: GOLDEN_DISCOVERY_RANKER_V1_UNSCORED_FALLBACK_QUERY.
   #   unscored_all_domains: also score never-scored rows of domain_score = 0 or
   #     unregistered domains once the domain_score > 0 search is empty.
   #     Env: GOLDEN_DISCOVERY_RANKER_V1_UNSCORED_ALL_DOMAINS.
   unscored_query: "hint"
   unscored_fallback_minutes: 60
+  unscored_fallback_query: "first_seen"
   unscored_all_domains: true

@@ -255,3 +255,89 @@ def test_second_stage_timeout_does_not_switch_hint_to_single_scan(monkeypatch):
     monkeypatch.setattr(r, "_shard_ids", lambda: [7])
     r.run_once()
     assert r._unscored_variant(7) == "hint"
+
+
+# --- unscored_query="first_seen" and unscored_fallback_query ---
+
+def test_first_seen_reads_the_oldest_unscored_rows_of_any_domain():
+    a = ("a", 1, 0, "anchor-a")
+    cur = Cursor([[("a",), ("b",)], [a]])
+    r = ranker(rescore_ttl_days=0, unscored_query="first_seen")
+    assert r._claim_steering_batch(cur, 7) == [a]
+    discovery, claim = cur.executed
+    for q in (discovery[0], claim[0]):
+        assert "FROM url_state_current_007 u" in q
+        assert "domain_state" not in q and "LATERAL" not in q and "/*+" not in q
+        assert "u.url_score_updated_at IS NULL" in q and "url_score <= 1.0" in q
+        assert "u.should_crawl = TRUE" in q and "u.first_seen < NOW()" in q
+        assert "ORDER BY u.first_seen ASC" in q
+    assert "FOR UPDATE" not in discovery[0] and "FOR UPDATE OF u SKIP LOCKED" in claim[0]
+    assert discovery[1] == (3, 3)
+    assert claim[1] == (3, ["a", "b"], 3)
+    assert r._last_variant[7] == "first_seen"
+
+
+def test_first_seen_empty_search_does_not_claim_or_run_a_second_stage():
+    for all_domains in (False, True):
+        cur = Cursor([[]])
+        r = ranker(rescore_ttl_days=0, unscored_query="first_seen", unscored_all_domains=all_domains)
+        assert r._claim_steering_batch(cur, 7) == []
+        assert len(cur.executed) == 1
+
+
+def test_first_seen_only_applies_to_unscored_only_mode():
+    for kwargs in ({"rescore_ttl_days": 5}, {"rescore_before": "2026-12-01T06:54:00+00:00"}):
+        cur = Cursor([[]])
+        ranker(unscored_query="first_seen", **kwargs)._claim_steering_batch(cur, 7)
+        assert "CROSS JOIN LATERAL" in cur.executed[0][0]
+
+
+def test_fallback_query_defaults_to_single_scan():
+    r = ranker(rescore_ttl_days=0, unscored_query="hint")
+    assert r.cfg.unscored_fallback_query == "single_scan"
+    r._note_timeout(7)
+    assert r._unscored_variant(7) == "single_scan"
+
+
+def test_unknown_fallback_query_is_rejected():
+    import pytest
+    for bad in ("hint", "lateral", "fast"):
+        with pytest.raises(ValueError):
+            ranker(unscored_fallback_query=bad)
+
+
+def test_hint_timeout_falls_back_to_first_seen_then_back_to_hint(monkeypatch, caplog):
+    from psycopg2.errors import QueryCanceled
+    clock = [1000.0]
+    monkeypatch.setattr(service.time, "monotonic", lambda: clock[0])
+    r = ranker(rescore_ttl_days=0, unscored_query="hint", unscored_fallback_query="first_seen")
+    calls = []
+
+    def score_batch(shard_id):
+        calls.append((shard_id, r._unscored_variant(shard_id)))
+        if shard_id == 7 and calls[-1][1] == "hint":
+            raise QueryCanceled()
+        return 0
+    monkeypatch.setattr(r, "_score_batch", score_batch)
+    monkeypatch.setattr(r, "_shard_ids", lambda: [7, 8])
+    with caplog.at_level("WARNING"):
+        r.run_once()
+    assert any(getattr(x, "event", "") == "golden_discovery_ranker_v1.unscored_fallback"
+               and x.shard_id == 7 and x.to_query == "first_seen" for x in caplog.records)
+    calls.clear(); r.run_once()
+    assert calls == [(7, "first_seen"), (8, "hint")]
+    clock[0] += 3601
+    calls.clear(); r.run_once()
+    assert calls[0] == (7, "hint")
+
+
+def test_first_seen_timeout_does_not_trigger_a_fallback(monkeypatch):
+    from psycopg2.errors import QueryCanceled
+    r = ranker(rescore_ttl_days=0, unscored_query="first_seen")
+
+    def score_batch(shard_id):
+        raise QueryCanceled()
+    monkeypatch.setattr(r, "_score_batch", score_batch)
+    monkeypatch.setattr(r, "_shard_ids", lambda: [7])
+    r.run_once()
+    assert r._fallback_until == {} and r._unscored_variant(7) == "first_seen"
