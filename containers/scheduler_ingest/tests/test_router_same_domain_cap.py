@@ -6,6 +6,9 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+
+import numpy as np
+import pyarrow as pa
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,9 +20,19 @@ from containers.scheduler_ingest.router.service import (
     RouterConfig,
     RouterService,
     resolve_same_domain_cap,
-    same_domain_over_cap,
+    _discovery_mask,
 )
 from libs.db.sharding.router import ShardRouter
+
+
+def same_domain_over_cap(domains, source, cap):
+    keep, counts = _discovery_mask(
+        pa.array([domain != source for domain in domains]), pa.repeat(0, len(domains)),
+        np.array([0, len(domains)]), cap,
+    )
+    result = [not flag for flag in keep.to_pylist()]
+    assert counts.tolist() == [sum(result)]
+    return result
 
 
 class SameDomainOverCapTest(unittest.TestCase):
@@ -141,7 +154,7 @@ def _make_service(tmp: Path, cap: int, split_subdomains=frozenset()) -> RouterSe
     svc._domain_cache = {}
     svc._domain_cache_born = 0.0
     svc.parquet_writer = ParquetBatchWriter(cfg.router_id)
-    svc._parent_url_score = lambda sess, shard_id, src_url: 0.25
+    svc._parent_scores = lambda sess, parents: {url: 0.25 for urls in parents.values() for url in urls}
     svc._domain_cache_for_folder = lambda: {}
     return svc
 

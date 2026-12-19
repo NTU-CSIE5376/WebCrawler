@@ -5,26 +5,27 @@ import logging
 import os
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Set
 
 
 logger = logging.getLogger("router")
 
 import psycopg2
+import numpy as np
 import pyarrow as pa
-from sqlalchemy import create_engine, text
+import pyarrow.compute as pc
+from sqlalchemy import bindparam, create_engine, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.exc import OperationalError, InterfaceError
 
 from libs.config.loader import load_yaml, require
 from libs.db.sharding.key import load_sharding_config
 from libs.db.sharding.router import ShardRouter, host_of
-from libs.ipc.jsonio import read_json, read_jsonl
-from libs.ipc.parquet import ParquetBatchWriter, routed_columns
-from libs.ipc.routed_schema import ROUTED_SCHEMAS
+from libs.ipc.jsonio import read_json, read_jsonl_with_size
+from libs.ipc.parquet import ParquetBatchWriter
+from libs.ipc.routed_schema import CONTENT_SCHEMA, DISCOVERY_SCHEMA
 from libs.ipc.new_link_record import (
     DISCOVERY_SOURCE_PAGE_OUTLINK,
     SOURCE_YOUTUBE_CHANNEL,
@@ -71,22 +72,61 @@ def _priority_fields(link: Dict[str, Any]) -> Dict[str, Any]:
     return {"url_priority": float(priority), "source": SOURCE_YOUTUBE_CHANNEL}
 
 
-def same_domain_over_cap(link_domains, src_domain: str, cap: int) -> list[bool]:
-    """For each outlink (given by its domain_key), whether it is over the
-    same-domain cap: True for the (cap+1)-th and later links whose domain equals
-    the page's own domain, in page order. Links to other domains are never
-    capped. cap <= 0 disables the cap (all False)."""
-    if cap <= 0:
-        return [False] * len(link_domains)
-    out = []
-    seen = 0
-    for d in link_domains:
-        if d == src_domain:
-            seen += 1
-            out.append(seen > cap)
-        else:
-            out.append(False)
-    return out
+_PAGE_FIELDS = [name for name in CONTENT_SCHEMA.names if name not in {
+    "url", "outlinks", "shard_id", "domain_id", "domain_score", "content_hash",
+}]
+
+
+def _link_columns(records):
+    """Flatten JSON outlinks once. Offsets preserve empty pages and link order."""
+    offsets = [0]
+    links = []
+    for rec in records:
+        links.extend(link for link in rec.get("outlinks", []) if link.get("url"))
+        offsets.append(len(links))
+    return np.asarray(offsets, dtype=np.int32), pa.record_batch({
+        "url": pa.array([link["url"] for link in links], type=pa.string()),
+        "anchor": pa.array([link.get("anchor") for link in links], type=pa.string()),
+        "priority": pa.array([
+            _priority_fields(link).get("url_priority") if "priority" in link else None
+            for link in links
+        ], type=pa.float64()),
+    })
+
+
+def _hostnames(urls):
+    # Restrict the fast path to simple ASCII authorities. Delegate credentials,
+    # IPv6, Unicode, malformed and relative inputs to the existing URL parser.
+    matches = pc.extract_regex(
+        urls, r"^[Hh][Tt][Tt][Pp][Ss]?://(?P<host>[A-Za-z0-9._-]+)(?::[0-9]+)?(?:[/?#]|$)",
+    )
+    hosts = pc.ascii_lower(pc.struct_field(matches, "host"))
+    if hosts.null_count:
+        missing = pc.is_null(hosts)
+        parsed = [host_of(url) for url in urls.filter(missing).to_pylist()]
+        hosts = pc.replace_with_mask(hosts, missing, pa.array(parsed, type=pa.string()))
+    return hosts
+
+
+def _routing_columns(routes, resolved):
+    return pa.record_batch({
+        "shard_id": pa.array([sid for _, sid, _ in routes], type=pa.int64()),
+        "domain_id": pa.array([resolved[d][0] for d, _, _ in routes], type=pa.int64()),
+        "domain_score": pa.array([resolved[d][1] for d, _, _ in routes], type=pa.float64()),
+    })
+
+
+def _discovery_mask(external, parent, offsets, cap):
+    """Count only same-domain links, resetting the cumulative count at each page."""
+    if not cap:
+        return pa.repeat(True, len(external)), np.zeros(len(offsets) - 1, dtype=np.int64)
+    same = pc.invert(external).to_numpy(zero_copy_only=False)
+    prefix = np.empty(len(same) + 1, dtype=np.int64)
+    prefix[0] = 0
+    np.cumsum(same, out=prefix[1:])
+    starts = prefix[offsets]
+    position = prefix[1:] - starts[parent.to_numpy()]
+    return pa.array(~same | (position <= cap)), np.maximum(np.diff(starts) - cap, 0)
 
 
 def sha1_hex(s: str) -> str:
@@ -118,6 +158,21 @@ class RouterConfig:
     # Max same-domain outlinks per page that become discovery records; links
     # past it stay in the page's outlinks but are not routed. 0 = off.
     max_same_domain_outlinks: int = 0
+    batch_outlinks: int = 32_768
+
+    def __post_init__(self):
+        if type(self.batch_outlinks) is not int or self.batch_outlinks < 1:
+            raise ValueError("router.batch_outlinks must be a positive integer")
+
+
+@dataclass
+class _FolderCounts:
+    files: int = 0
+    records: int = 0
+    links: int = 0
+    errors: int = 0
+    capped_pages: int = 0
+    capped_links: int = 0
 
 
 class RouterService:
@@ -152,7 +207,6 @@ class RouterService:
         self.stats = StatsDeltaWriter(self.cfg.stats_dir)
         self._domain_cache: Dict[str, tuple[int, float]] = {}
         self._domain_cache_born = time.monotonic()
-        self._made_dirs: Set[Path] = set()
         cap = self.cfg.max_same_domain_outlinks
         logger.info(
             "route.outlink_cap_config",
@@ -166,24 +220,16 @@ class RouterService:
         date, time = current_interval(self.cfg.interval_minutes)
         return base / date / time
 
-    @staticmethod
-    def _append_columns(columns, **values):
-        if values.keys() != columns.keys():
-            raise ValueError('output fields do not match the routed schema')
-        for name, column in columns.items():
-            column.append(values[name])
-
     def _flush(self, pending) -> None:
-        """Publish only domain-resolved output from successful transactions."""
+        """Partition after resolving the batch, keeping each destination in input order."""
         try:
-            for ingestor_id, streams in pending.items():
-                for kind, columns in streams.items():
-                    schema = ROUTED_SCHEMAS[kind]
-                    if columns[schema.names[0]]:
-                        batch = pa.RecordBatch.from_pydict(columns, schema=schema)
-                        self.parquet_writer.append_batch(self._out_dir(ingestor_id), kind, batch)
+            for kind, batch in pending.items():
+                owners = batch["shard_id"].to_numpy() // self.sharder.shards_per_ingestor
+                for owner in np.unique(owners):
+                    part = batch.filter(pa.array(owners == owner))
+                    self.parquet_writer.append_batch(self._out_dir(int(owner)), kind, part)
         except Exception as exc:
-            raise RouterOutputError('could not publish router output') from exc
+            raise RouterOutputError("could not publish router output") from exc
 
     def _domain_cache_for_folder(self) -> Dict[str, tuple[int, float]]:
         if (
@@ -194,270 +240,184 @@ class RouterService:
             self._domain_cache_born = time.monotonic()
         return self._domain_cache
 
+    def _batches(self, records):
+        """Keep pages whole, including a single page larger than either budget."""
+        pages = []
+        parents = set()
+        units = size = 0
+        byte_limit = self.cfg.output_max_buffer_mib * 1024**2
+        for rec, raw_size in records:
+            links = rec.get("outlinks", [])
+            cost = max(1, len(links))
+            parent = rec.get("url") if links else None
+            # A repeated parent must see a fresh score, even within one folder.
+            if pages and (units + cost > self.cfg.batch_outlinks
+                          or size + raw_size > byte_limit or parent in parents):
+                yield pages
+                pages, parents = [], set()
+                units = size = 0
+            pages.append(rec)
+            if parent:
+                parents.add(parent)
+            units += cost
+            size += raw_size
+        if pages:
+            yield pages
+
+    @staticmethod
+    def _parent_scores(sess, parents):
+        scores = {}
+        for shard, urls in parents.items():
+            query = text(
+                f"SELECT url, url_score FROM url_state_current_{shard:03d} WHERE url IN :urls"
+            ).bindparams(bindparam("urls", expanding=True))
+            # Bound SQL parameters independently of the number of outlinks.
+            for start in range(0, len(urls), 1000):
+                for url, score in sess.execute(query, {"urls": urls[start:start + 1000]}):
+                    if score is not None:
+                        scores[url] = float(score)
+        return scores
+
+    def _prepare_batch(self, records, cache):
+        offsets, links = _link_columns(records)
+        parent = pc.list_parent_indices(pa.ListArray.from_arrays(offsets, links["url"]))
+        hosts = _hostnames(links["url"]).dictionary_encode()
+        # Only distinct hosts cross back into Python for public suffix and shard rules.
+        destinations = [self.sharder.route(host) for host in hosts.dictionary.to_pylist()]
+        sources = [self.sharder.route(host_of(rec.get("url"))) for rec in records]
+        domains = {domain: shard for domain, shard, _ in sources + destinations}
+        parents = defaultdict(list)
+        for i, (rec, (_, shard, _)) in enumerate(zip(records, sources)):
+            if offsets[i] != offsets[i + 1] and rec.get("url"):
+                parents[shard].append(rec["url"])
+
+        # Isolate new IDs until commit. Do not hold a transaction during Arrow work.
+        cached = {d: cache[d] for d in domains if d in cache}
+        with self.Session() as sess, sess.begin():
+            resolved = DomainResolver(sess, cached).batch_ensure_and_get(domains)
+            scores = self._parent_scores(sess, parents)
+        cache.update(resolved)
+
+        source = _routing_columns(sources, resolved)
+        dest = _routing_columns(destinations, resolved).take(hosts.indices)
+        page_urls = pa.array([row.get("url") for row in records], type=pa.string())
+        page_scores = pa.array([scores.get(row.get("url")) for row in records], type=pa.float64())
+        external = pc.not_equal(dest["domain_id"], source["domain_id"].take(parent))
+        priority = links["priority"]
+        discoveries = pa.RecordBatch.from_pydict({
+            "url": links["url"],
+            "status": pa.repeat("new", len(links)),
+            "shard_id": dest["shard_id"],
+            "domain_id": dest["domain_id"],
+            "domain_score": dest["domain_score"],
+            "discovered_from": page_urls.take(parent),
+            "discovery_source_type": pa.repeat(DISCOVERY_SOURCE_PAGE_OUTLINK, len(links)),
+            "parent_page_score": page_scores.take(parent),
+            "inlink_count_approx": pa.repeat(1, len(links)),
+            "inlink_count_external": external.cast(pa.int64()),
+            "anchor_text": links["anchor"],
+            "url_priority": priority,
+            "source": pc.if_else(pc.is_valid(priority), SOURCE_YOUTUBE_CHANNEL, SOURCE_NATURAL),
+        }, schema=DISCOVERY_SCHEMA)
+
+        # The cap affects discovery only. Keep the complete, ordered content list.
+        outlinks = pa.ListArray.from_arrays(offsets, pa.StructArray.from_arrays(
+            [links["url"], dest["domain_id"], links["anchor"]], names=["url", "domain_id", "anchor"],
+        ))
+        content = pa.RecordBatch.from_pydict({
+            **{name: [row.get(name) for row in records] for name in _PAGE_FIELDS},
+            "url": page_urls, "outlinks": outlinks, "shard_id": source["shard_id"],
+            "domain_id": source["domain_id"], "domain_score": source["domain_score"],
+            "content_hash": [
+                sha1_hex(row["content"]) if row.get("status") == "ok"
+                and isinstance(row.get("content"), str) else None for row in records
+            ],
+        }, schema=CONTENT_SCHEMA)
+
+        caps = []
+        cap = self.cfg.max_same_domain_outlinks
+        if cap and np.diff(offsets).max() > cap:
+            keep, excess = _discovery_mask(external, parent, offsets, cap)
+            discoveries = discoveries.filter(keep)
+            for i in np.flatnonzero(excess):
+                caps.append((sources[i][0], records[i].get("url"),
+                             int(offsets[i + 1] - offsets[i]), int(excess[i])))
+        return {"discovery": discoveries, "content": content}, caps
+
+    def _process_batch(self, records, cache, counts):
+        for attempt in range(3):
+            try:
+                pending, caps = self._prepare_batch(records, cache)
+                break
+            except pa.ArrowException as exc:
+                # Conversion moved ahead of publication. Keep the same checkpoint
+                # barrier as a failed Parquet write rather than skipping the page.
+                raise RouterOutputError("could not build router columns") from exc
+            except (OperationalError, InterfaceError) as exc:
+                if attempt < 2:
+                    self.engine.dispose()
+                    time.sleep(0.2 * (2 ** attempt))
+                    continue
+                # A persistent connection failure must not skip a whole batch.
+                if len(records) > 1:
+                    raise
+                logger.error("route.db_error", extra={"event": "route.db_error", "error": str(exc)})
+                counts.errors += 1
+                return
+            except Exception as exc:
+                if len(records) == 1:
+                    logger.error("route.domain_error", extra={"event": "route.domain_error", "error": str(exc)})
+                    counts.errors += 1
+                    return
+                # Isolate a bad page before any output from this batch is published.
+                mid = len(records) // 2
+                self._process_batch(records[:mid], cache, counts)
+                self._process_batch(records[mid:], cache, counts)
+                return
+
+        # Do not retry a partially published batch.
+        self._flush(pending)
+        counts.records += len(records)
+        counts.links += len(pending["discovery"])
+        for domain, url, total, capped in caps:
+            counts.capped_links += capped
+            counts.capped_pages += 1
+            logger.info("route.outlinks_capped", extra={
+                "event": "route.outlinks_capped", "url": url, "domain": domain,
+                "outlinks": total, "capped": capped, "cap": self.cfg.max_same_domain_outlinks,
+            })
+
     def process_folder(self, folder: Path) -> None:
-        """
-        Read crawler JSON output; publish typed discovery/content Parquet batches.
-        """
-        logger.info(
-            "route.folder_start",
-            extra={"event": "route.folder_start", "folder": str(folder)},
-        )
+        logger.info("route.folder_start", extra={"event": "route.folder_start", "folder": str(folder)})
         started = time.monotonic()
-        error = 0
-        file_cnt = 0
-        # Keep input attempts separate from records successfully flushed.
-        record_cnt = 0
-        records = 0
-        links = 0
-        # Same-domain outlinks over the cap (not routed), and pages that hit it.
-        capped_links = 0
-        capped_pages = 0
+        counts = _FolderCounts()
+        cache = self._domain_cache_for_folder()
 
-        domain_cache = self._domain_cache_for_folder()
+        def records():
+            for f in folder.iterdir():
+                if not f.is_file() or f.suffix not in (".json", ".jsonl"):
+                    continue
+                counts.files += 1
+                if f.suffix == ".json":
+                    yield read_json(f), f.stat().st_size
+                else:
+                    yield from read_jsonl_with_size(f)
 
-        for f in folder.iterdir():
-            if not f.is_file():
-                continue
-
-            if f.suffix == ".json":
-                recs = [read_json(f)]
-                file_cnt += 1
-            elif f.suffix == ".jsonl":
-                recs = read_jsonl(f)
-                file_cnt += 1
-            else:
-                continue
-
-            for rec in recs:
-                record_cnt += 1
-                status = rec.get("status")  # "ok"/"fail"
-                content = rec.get("content")
-                outlinks = rec.get("outlinks", [])
-
-                host = host_of(rec.get("url"))
-                domain = self.sharder.domain_key(host)
-                shard_id = self.sharder.domain_to_shard(host)
-                ingestor_id = self.sharder.shard_to_ingestor(shard_id)
-
-                content_hash = None
-                if status == "ok" and isinstance(content, str):
-                    content_hash = sha1_hex(content)
-
-                for attempt in range(3):
-                    # Output lines are buffered per record and written only
-                    # after the DB work succeeds, so a retried record no
-                    # longer leaves duplicate outlink lines behind.
-                    pending = defaultdict(routed_columns)
-                    try:
-                        with self.Session() as sess:
-                            domain_resolver = DomainResolver(sess, domain_cache)
-                            with sess.begin():
-                                # resolve domain_id from DB (insert if missing)
-                                domain_id, domain_score = domain_resolver.ensure_and_get(domain, shard_id)
-
-                                src_url = rec.get("url")
-                                # Score of the page these outlinks were found on,
-                                # recorded as each link's parent_page_score. Skip
-                                # the lookup when there are no links to score.
-                                parent_page_score = (
-                                    self._parent_url_score(sess, shard_id, src_url)
-                                    if outlinks else None
-                                )
-                                routed = self._route_links(outlinks)
-                                # One SELECT for every uncached outlink domain
-                                # instead of INSERT + SELECT per domain.
-                                domain_resolver.batch_ensure_and_get(
-                                    {d: sid for _, d, sid, _ in routed}
-                                )
-                                over_cap = same_domain_over_cap(
-                                    [d for _, d, _, _ in routed], domain,
-                                    self.cfg.max_same_domain_outlinks,
-                                )
-                                rec_capped = sum(over_cap)
-                                new_outlinks = []
-                                for (link, link_domain, link_shard, link_ingestor), capped in zip(routed, over_cap):
-                                    l = self._process_link(
-                                        domain_resolver, link, src_url, domain, parent_page_score,
-                                        link_domain, link_shard, link_ingestor, pending,
-                                        emit_discovery=not capped,
-                                    )
-                                    if l:
-                                        new_outlinks.append(l)
-
-                        self._append_columns(pending[ingestor_id]['content'],
-                            url=rec.get("url"), status=status, fetched_at=rec.get("fetched_at"),
-                            fail_reason=rec.get("fail_reason"), content=content, outlinks=new_outlinks,
-                            shard_id=shard_id, domain_id=domain_id, domain_score=domain_score,
-                            content_hash=content_hash, title=rec.get("title"),
-                            hreflang_count=rec.get("hreflang_count"), has_json_ld=rec.get("has_json_ld"),
-                            last_modified=rec.get("last_modified"), etag=rec.get("etag"),
-                            cache_control=rec.get("cache_control"), is_redirect=rec.get("is_redirect"),
-                            redirect_hop_count=rec.get("redirect_hop_count"),
-                        )
-
-                        self._flush(pending)
-                        records += 1
-                        links += len(new_outlinks) - rec_capped
-                        if rec_capped:
-                            capped_links += rec_capped
-                            capped_pages += 1
-                            logger.info(
-                                "route.outlinks_capped",
-                                extra={
-                                    "event": "route.outlinks_capped",
-                                    "url": src_url,
-                                    "domain": domain,
-                                    "outlinks": len(routed),
-                                    "capped": rec_capped,
-                                    "cap": self.cfg.max_same_domain_outlinks,
-                                },
-                            )
-                        break # success
-
-                    except (OperationalError, InterfaceError) as e:
-                        # connection reset / server closed / broken pipe
-                        if attempt == 2:
-                            logger.error(
-                                "route.db_error",
-                                extra={
-                                    "event": "route.db_error",
-                                    "domain": domain,
-                                    "error": str(e),
-                                },
-                            )
-                            error += 1
-                            break
-
-                        try:
-                            self.engine.dispose()
-                        except Exception:
-                            pass
-                        time.sleep(0.2 * (2 ** attempt))
-
-                    except RouterOutputError:
-                        raise
-                    except Exception as e:
-                        logger.error(
-                            "route.domain_error",
-                            extra={
-                                "event": "route.domain_error",
-                                "domain": domain,
-                                "error": str(e),
-                            },
-                        )
-                        error += 1
-                        break
-
-        # All destination tails must be closed before main.py checkpoints.
+        for pages in self._batches(records()):
+            self._process_batch(pages, cache, counts)
         self.parquet_writer.flush()
-        if error:
-            self.stats.write(
-                source="router",
-                counters={
-                    "error_count": error,
-                    "route_error": error,
-                },
-            )
+        if counts.errors:
+            self.stats.write(source="router", counters={
+                "error_count": counts.errors, "route_error": counts.errors,
+            })
         duration = time.monotonic() - started
-        logger.info(
-            "route.folder_done",
-            extra={
-                "event": "route.folder_done",
-                "folder": str(folder),
-                "file_cnt": file_cnt,
-                "record_cnt": record_cnt,
-                "duration_sec": duration,
-                "errors": error,
-                "records": records,
-                "links": links,
-                "same_domain_capped_links": capped_links,
-                "same_domain_capped_pages": capped_pages,
-                "duration_s": duration,
-            },
-        )
-
-    def _parent_url_score(self, sess, shard_id: int, src_url: Optional[str]) -> Optional[float]:
-        """url_score of the parent page (the crawled page that emitted these
-        outlinks). Stored as each link's parent_page_score so the ingestor keeps
-        the highest-scoring parent. None when the page is not in
-        url_state_current yet, which the ingestor ranks lowest.
-        """
-        if not src_url:
-            return None
-        row = sess.execute(
-            text(f"SELECT url_score FROM url_state_current_{shard_id:03d} WHERE url = :url"),
-            {"url": src_url},
-        ).first()
-        return float(row.url_score) if row and row.url_score is not None else None
-
-    def _route_links(self, outlinks) -> list[tuple[Dict[str, str], str, int, int]]:
-        """(link, domain, shard_id, ingestor_id) for every outlink with a url."""
-        routed = []
-        for link in outlinks:
-            url = link.get("url")
-            if not url:
-                continue
-            host = host_of(url)
-            shard_id = self.sharder.domain_to_shard(host)
-            routed.append((
-                link,
-                self.sharder.domain_key(host),
-                shard_id,
-                self.sharder.shard_to_ingestor(shard_id),
-            ))
-        return routed
-
-    def _process_link(
-        self,
-        domain_resolver: DomainResolver,
-        link: Dict[str, str],
-        src_url: Optional[str],
-        src_domain: str,
-        parent_page_score: Optional[float],
-        domain: str,
-        shard_id: int,
-        ingestor_id: int,
-        pending,
-        emit_discovery: bool = True,
-    ) -> Optional[Dict[str, Any]]:
-        """Build the discovery record for one outlink (unless emit_discovery is
-        False, i.e. the link is over the same-domain cap) and return the entry
-        kept in the page's own outlinks list."""
-        url = link.get("url")
-        anchor = link.get("anchor")
-        if not url:
-            return None
-
-        try:
-            domain_id, domain_score = domain_resolver.ensure_and_get(domain, shard_id)
-            if not emit_discovery:
-                return {"url": url, "domain_id": domain_id, "anchor": anchor}
-            priority = _priority_fields(link)
-            self._append_columns(pending[ingestor_id]['discovery'],
-                url=url, status='new', shard_id=shard_id, domain_id=domain_id,
-                domain_score=domain_score, discovered_from=src_url,
-                discovery_source_type=DISCOVERY_SOURCE_PAGE_OUTLINK,
-                parent_page_score=parent_page_score, inlink_count_approx=1,
-                inlink_count_external=int(src_domain != domain), anchor_text=anchor,
-                url_priority=priority.get('url_priority'), source=priority.get('source', SOURCE_NATURAL),
-            )
-
-            return {
-                "url": url,
-                "domain_id": domain_id,
-                "anchor": anchor,
-            }
-        except Exception as e:
-            logger.error(
-                "route.link_error",
-                extra={
-                    "event": "route.link_error",
-                    "url": url,
-                    "error": str(e),
-                },
-            )
-            raise
-
+        logger.info("route.folder_done", extra={
+            "event": "route.folder_done", "folder": str(folder), "file_cnt": counts.files,
+            "record_cnt": counts.records + counts.errors, "duration_sec": duration,
+            "errors": counts.errors, "records": counts.records, "links": counts.links,
+            "same_domain_capped_links": counts.capped_links,
+            "same_domain_capped_pages": counts.capped_pages, "duration_s": duration,
+        })
 
 def load_router_config(path: str, router_id: int) -> RouterConfig:
     raw = load_yaml(path)
@@ -482,6 +442,7 @@ def load_router_config(path: str, router_id: int) -> RouterConfig:
         split_subdomains=split_subdomains,
         postgres_dsn=dsn,
         max_same_domain_outlinks=resolve_same_domain_cap(r, router_id),
+        batch_outlinks=r.get("batch_outlinks", RouterConfig.batch_outlinks),
         output_batch_records=int(r.get('output_batch_records', 16384)),
         output_max_buffer_mib=int(r.get('output_max_buffer_mib', 64)),
         output_flush_seconds=float(r.get('output_flush_seconds', 1.0)),

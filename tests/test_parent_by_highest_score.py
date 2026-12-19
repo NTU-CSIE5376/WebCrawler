@@ -110,14 +110,6 @@ class DiscoveryUpdateSqlTest(unittest.TestCase):
         self.assertIn("incoming.parent_page_score > current_url.parent_page_score", sql)
 
 
-class _FakeResult:
-    def __init__(self, row):
-        self._row = row
-
-    def first(self):
-        return self._row
-
-
 class _FakeSess:
     def __init__(self, row):
         self.row = row
@@ -125,7 +117,7 @@ class _FakeSess:
 
     def execute(self, stmt, params=None):
         self.captured = (str(stmt), params)
-        return _FakeResult(self.row)
+        return [(params["urls"][0], self.row.url_score)] if self.row else []
 
 
 class RouterParentUrlScoreTest(unittest.TestCase):
@@ -135,7 +127,7 @@ class RouterParentUrlScoreTest(unittest.TestCase):
     @staticmethod
     def _call(sess, shard_id, src_url):
         from containers.scheduler_ingest.router.service import RouterService
-        return RouterService._parent_url_score(None, sess, shard_id, src_url)
+        return RouterService._parent_scores(sess, {shard_id: [src_url]} if src_url else {}).get(src_url)
 
     def test_returns_parent_page_url_score_from_its_shard(self):
         sess = _FakeSess(SimpleNamespace(url_score=0.7))
@@ -143,7 +135,7 @@ class RouterParentUrlScoreTest(unittest.TestCase):
         self.assertEqual(score, 0.7)
         sql, params = sess.captured
         self.assertIn("FROM url_state_current_007", sql)  # zero-padded parent shard
-        self.assertEqual(params, {"url": "https://example.com/parent"})
+        self.assertEqual(params, {"urls": ["https://example.com/parent"]})
 
     def test_no_src_url_skips_query(self):
         sess = _FakeSess(SimpleNamespace(url_score=0.7))
