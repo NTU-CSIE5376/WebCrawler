@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import errno
 import asyncio
+import os
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 from unittest.mock import Mock
@@ -532,6 +534,22 @@ def test_invalid_processing_mode_is_rejected_before_publication(setup_api, mode)
     })
     assert result.status_code == 400
     assert not list(svc.pending_dir.glob("*.json"))
+
+
+def test_crawler_listing_skips_manifest_directory(setup_api, monkeypatch):
+    _, svc, *_ = setup_api
+    job_id = svc.submit(["https://example.org/queued"])
+    expected = svc.active_jobs()
+    assert [job["job_id"] for job in expected["jobs"]] == [job_id]
+    scandir = os.scandir
+
+    def guard(path):
+        assert Path(path) != svc.pending_dir
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", guard)
+    assert svc.active_jobs(crawler_id=0) == expected
+    assert svc.active_jobs(crawler_id=1)["jobs"] == []
 
 
 def test_active_job_listing_filters_and_paginates_without_finished_history(setup_api):

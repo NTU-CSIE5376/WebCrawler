@@ -87,8 +87,12 @@ class ManualBulkCrawlService:
     def active_jobs(self, *, crawler_id=None, client_prefix="", limit=200, after=""):
         # Completed jobs retain manifests for result retrieval. Scan unfinished
         # partition markers instead, so hourly/daily history does not grow this query.
-        pattern = f"crawler_{crawler_id:02d}/*.json" if crawler_id is not None else "crawler_*/*.json"
-        ids = sorted({p.stem for p in self.pending_dir.glob(pattern) if p.stem > after})
+        if crawler_id is None:
+            markers = self.pending_dir.glob("crawler_*/*.json")
+        else:
+            # Python 3.12 glob scans the parent even for a literal first component.
+            markers = (self.pending_dir / f"crawler_{crawler_id:02d}").glob("*.json")
+        ids = sorted({p.stem for p in markers if p.stem > after})
         jobs = []
         cursor = None
         for job_id in ids:
