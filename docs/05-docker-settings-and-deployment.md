@@ -88,12 +88,18 @@ tuning. Baseline workers use global concurrency 256; the canary uses 384 and a
 150,000,000-byte scraper buffer. The default scraper buffer is 100,000,000 bytes;
 `CRAWLER_SCRAPER_SLOT_MAX_ACTIVE_SIZE` overrides it.
 
+Compose sets a soft pace of 65 request starts per second per worker via
+`CRAWLER_MAX_REQUEST_STARTS_PER_SECOND`. Successful responses can be slower.
+`CRAWLER_GC_THRESHOLD0` sets the engine process generation-zero threshold
+to 7,000. Each worker runs one JSON writer child by default
+(`CRAWLER_JSON_WRITER_PROCESSES`).
+
 HTML extraction runs in four child processes per crawler worker by default.
 `CRAWLER_PARSER_PROCESSES` controls this count; set it to `0` for inline parsing.
 With 16 crawler workers, the default adds 64 parser processes. At this setting,
 each worker submits at most eight responses to its parser pool; additional responses wait
-asynchronously under Scrapy's scraper size backpressure. Result writing and
-request accounting stay in the crawler process, and child processes return
+asynchronously under Scrapy's scraper size backpressure. The crawler accounts for requests and waits for writer acknowledgements.
+Parser children return
 extracted fields without sending the HTML back. Manual bulk crawls use their
 existing save path. Heartbeats expose `parser_inflight` (submitted responses)
 and `parser_waiting` (callbacks waiting for a slot). Restart workers after

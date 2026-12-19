@@ -2,7 +2,7 @@ import asyncio
 from unittest.mock import Mock
 import pytest
 from scrapy.exceptions import NotConfigured
-from crawler.middlewares import pacing
+from containers.crawler.crawler.middlewares import pacing
 
 
 def test_zero_disables_pacer():
