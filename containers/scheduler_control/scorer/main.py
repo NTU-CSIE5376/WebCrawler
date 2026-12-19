@@ -215,6 +215,9 @@ def main() -> None:
             f"{ENV_PREFIX}_UNSCORED_FALLBACK_MINUTES",
             int(scorer_raw.get("unscored_fallback_minutes", 60)),
         ),
+        unscored_fallback_query=_env_str(
+            f"{ENV_PREFIX}_UNSCORED_FALLBACK_QUERY",
+            str(scorer_raw.get("unscored_fallback_query") or "single_scan")) or "single_scan",
         unscored_all_domains=_env_bool(
             f"{ENV_PREFIX}_UNSCORED_ALL_DOMAINS",
             bool(scorer_raw.get("unscored_all_domains", False)),
@@ -239,9 +242,11 @@ def main() -> None:
                "unscored_query_active": (cfg.unscored_query if not cfg.rescore_before and cfg.rescore_ttl_days <= 0
                                          else "lateral"),
                "unscored_fallback_minutes": cfg.unscored_fallback_minutes,
+               "unscored_fallback_query": cfg.unscored_fallback_query,
                "unscored_all_domains": cfg.unscored_all_domains,
                "unscored_all_domains_active": (cfg.unscored_all_domains and cfg.domain_priority_steering_enabled
-                                               and not cfg.rescore_before and cfg.rescore_ttl_days <= 0)},
+                                               and not cfg.rescore_before and cfg.rescore_ttl_days <= 0
+                                               and cfg.unscored_query != "first_seen")},
     )
 
     svc = GoldenDiscoveryRankerService(cfg=cfg, Session=Session, scorer=scorer,

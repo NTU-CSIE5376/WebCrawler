@@ -479,6 +479,80 @@ class RankerClaimDatabaseTest(unittest.TestCase):
         self.assertEqual(got_a, zero_order[:2])
         self.assertEqual(got_b, zero_order[2:4])
 
+    def test_first_seen_claims_oldest_unscored_rows_of_every_domain(self):
+        zero_order = self._zero_tier_fixture()
+        now = datetime.now(timezone.utc)
+        with self.admin.cursor() as cur:
+            # Domain 1 (top tier) NULL rows are newer than the zero-tier ones; one should_crawl FALSE row is oldest.
+            cur.execute("UPDATE url_state_current_000 SET first_seen=%s WHERE url=ANY(%s)",
+                        (now - timedelta(days=5), [self.url(1, 0), self.url(1, 1)]))
+            cur.execute("INSERT INTO url_state_current_000 VALUES (%s, 6, FALSE, %s, NULL, NULL, 1, 0, '')",
+                        (self.url(6, 20), now - timedelta(days=90)))
+        expected = zero_order + [self.url(1, 0), self.url(1, 1)]
+        for all_domains in (False, True):
+            with self.subTest(unscored_all_domains=all_domains):
+                kw = dict(rescore_ttl_days=0, min_age_days=1, unscored_query="first_seen",
+                          unscored_all_domains=all_domains)
+                conn = self.connection()
+                self.assertEqual([r[0] for r in self.claim(conn, 100, **kw)], expected)
+                conn.rollback()
+                self.assertEqual([r[0] for r in self.claim(conn, 3, **kw)], expected[:3])
+                conn.rollback()
+
+    def test_first_seen_concurrent_workers_claim_disjoint_rows(self):
+        zero_order = self._zero_tier_fixture()
+        kw = dict(rescore_ttl_days=0, min_age_days=1, unscored_query="first_seen")
+        a, b = self.connection(), self.connection()
+        got_a = [r[0] for r in self.claim(a, 2, **kw)]
+        got_b = [r[0] for r in self.claim(b, 4, **kw)]
+        self.assertEqual(got_a, zero_order[:2])
+        self.assertEqual(got_b, zero_order[2:4])  # SKIP LOCKED: a partial batch, no overlap
+
+    def test_first_seen_search_stops_after_one_batch_in_a_large_single_domain_backlog(self):
+        """12/15 shard 62: one domain added 545k NULL rows. The first_seen search must read about
+        batch_size index entries, not the whole backlog (single_scan sorts all of it)."""
+        backlog, batch = 20000, 100
+        now = datetime.now(timezone.utc)
+        with self.admin.cursor() as cur:
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_url_state_current_000_golden_discovery_v1_unscored
+                ON url_state_current_000 (first_seen ASC) WHERE should_crawl = true AND url_score_updated_at IS NULL""")
+            self.addCleanup(self._drop_unscored_index)
+            cur.execute("INSERT INTO domain_state VALUES (7, 0, 0.8)")
+            execute_values(cur, "INSERT INTO url_state_current_000 VALUES %s",
+                           [(self.url(7, i), 7, True, now - timedelta(days=2, seconds=-i), None, None, 1, 0, "")
+                            for i in range(backlog)], page_size=5000)
+            cur.execute("ANALYZE url_state_current_000")
+        kw = dict(rescore_ttl_days=0, min_age_days=1, unscored_query="first_seen")
+        conn = self.connection()
+        got = [r[0] for r in self.claim(conn, batch, **kw)]
+        conn.rollback()
+        self.assertEqual(got, [self.url(7, i) for i in range(batch)])
+        captured = []
+
+        class Capture:
+            def execute(self, q, p):
+                captured.append((q, p))
+
+            def fetchall(self):
+                return []
+        self.ranker(batch, **kw)._claim_steering_batch(Capture(), 0)
+        q, p = captured[0]
+        with self.connection().cursor() as cur:
+            cur.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + q, p)
+            plan = cur.fetchone()[0][0]["Plan"]
+        nodes, stack = [], [plan]
+        while stack:
+            n = stack.pop(); nodes.append(n); stack.extend(n.get("Plans", []))
+        self.assertNotIn("Sort", {n["Node Type"] for n in nodes})
+        scans = [n for n in nodes if "Scan" in n["Node Type"]]
+        self.assertEqual([n.get("Index Name") for n in scans],
+                         ["idx_url_state_current_000_golden_discovery_v1_unscored"])
+        self.assertLessEqual(scans[0]["Actual Rows"], batch)
+
+    def _drop_unscored_index(self):
+        with self.admin.cursor() as cur:
+            cur.execute("DROP INDEX IF EXISTS idx_url_state_current_000_golden_discovery_v1_unscored")
+
     @unittest.skipUnless(os.environ.get("RANKER_CLAIM_TEST_LARGE"),"set RANKER_CLAIM_TEST_LARGE for 1000-row lock comparison")
     def test_thousand_row_lock_comparison(self):
         self.reset(domains=8,per_domain=2000)
