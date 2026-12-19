@@ -35,11 +35,17 @@ def main() -> None:
 
     strategy_name = os.environ.get("OFFERER_STRATEGY", "").lower()
     job_api_url = os.getenv("OFFERER_JOB_API_URL", offerer.get("job_api_url", ""))
+    demand_query_workers = 1
+    if strategy_name == "golden_discovery_ranker_v1" and job_api_url:
+        demand_query_workers = int(offerer.get("job_demand_query_workers", 1))
+        if demand_query_workers < 1:
+            raise ValueError("job_demand_query_workers must be positive")
+
     engine = create_engine(
         str(require(pg, "dsn")),
         pool_pre_ping=True,
         pool_recycle=1800,
-        pool_size=2,
+        pool_size=max(2, demand_query_workers),
         max_overflow=1,
         pool_timeout=30,
         future=True,
@@ -55,7 +61,7 @@ def main() -> None:
     if strategy_name == "read_only":
         selector = ReadOnlyStrategy(Session=Session)
     elif strategy_name == "golden_discovery_ranker_v1":
-        selector = GoldenDiscoveryRankerV1Strategy(Session=Session)
+        selector = GoldenDiscoveryRankerV1Strategy(Session=Session, demand_query_workers=demand_query_workers)
     else:
         selector = ExampleStrategy(Session=Session)
 

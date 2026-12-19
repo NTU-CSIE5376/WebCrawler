@@ -25,6 +25,7 @@ offerer:
   max_outstanding_job_urls: 100000
   job_api_max_urls: 10000
   job_probe_urls: 8
+  job_demand_query_workers: 4
 
 
 postgres:
