@@ -85,8 +85,8 @@ services:
     logging: *loki-logging
 
   api:
-    mem_limit: ${API_MEMORY_LIMIT:-8g}
-    memswap_limit: ${API_MEMORY_LIMIT:-8g}
+    mem_limit: ${API_MEMORY_LIMIT:-12g}
+    memswap_limit: ${API_MEMORY_LIMIT:-12g}
     build:
       context: .
       dockerfile: containers/api/Dockerfile
@@ -99,6 +99,7 @@ services:
       - "${API_BIND_ADDRESS:-127.0.0.1}:${API_PORT:-4000}:8080"
     volumes:
       - ./:/app:ro
+      - /data/ipc/domain-ranking:/data/ipc/domain-ranking:ro
       - ${MANUAL_BULK_CRAWL_DATA_DIR:-/data/manual_bulk_crawls}:/data/manual_bulk_crawls
     logging:
       driver: json-file
@@ -136,7 +137,18 @@ services:
       dockerfile: containers/crawler/Dockerfile
     container_name: crawler
     init: true
+    # Longer than Supervisor's 60-second worker shutdown timeout.
+    stop_grace_period: 90s
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 4096
     environment:
+      - CRAWLER_MAX_REQUEST_STARTS_PER_SECOND=${CRAWLER_MAX_REQUEST_STARTS_PER_SECOND:-65}
+      - CRAWLER_GC_THRESHOLD0=${CRAWLER_GC_THRESHOLD0:-7000}
+      - CRAWLER_MANUAL_BULK_CRAWL_MAX_ACTIVE_JOBS=${CRAWLER_MANUAL_BULK_CRAWL_MAX_ACTIVE_JOBS:-12000}
+      - CRAWLER_JSON_WRITER_PROCESSES=${CRAWLER_JSON_WRITER_PROCESSES:-1}
+      - CRAWLER_PARSER_PROCESSES=${CRAWLER_PARSER_PROCESSES:-4}
       - MANUAL_BULK_CRAWL_SCHEDULING_POLICY=weighted
     dns:
       - 8.8.8.8

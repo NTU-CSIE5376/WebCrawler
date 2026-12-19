@@ -33,6 +33,8 @@ def main() -> None:
     if not (id_start <= offerer_id <= id_end):
         raise SystemExit(f"offerer-id {offerer_id} not in configured range [{id_start}, {id_end}]")
 
+    strategy_name = os.environ.get("OFFERER_STRATEGY", "").lower()
+    job_api_url = os.getenv("OFFERER_JOB_API_URL", offerer.get("job_api_url", ""))
     engine = create_engine(
         str(require(pg, "dsn")),
         pool_pre_ping=True,
@@ -50,7 +52,6 @@ def main() -> None:
     )
     Session = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 
-    strategy_name = os.environ.get("OFFERER_STRATEGY", "").lower()
     if strategy_name == "read_only":
         selector = ReadOnlyStrategy(Session=Session)
     elif strategy_name == "golden_discovery_ranker_v1":
@@ -71,8 +72,15 @@ def main() -> None:
         low_watermark_domains=int(offerer.get("low_watermark_domains", 16)),
         per_domain_url_cap=int(offerer.get("per_domain_url_cap", 100)),
         stats_dir=str(offerer.get("stats_dir", "/data/ipc/stats")),
+        job_api_url=job_api_url,
+        job_api_max_urls=int(offerer.get("job_api_max_urls", 10000)),
+        max_outstanding_job_urls=int(offerer.get("max_outstanding_job_urls", 100000)),
+        job_binary_ready_url_limit=int(offerer.get("job_binary_ready_url_limit", 10000)),
+        job_target_qps=float(offerer.get("job_target_qps", 50)),
+        job_probe_urls=int(offerer.get("job_probe_urls", 8)),
         peek_multiplier=int(offerer.get("peek_multiplier", 3)),
         peek_hard_cap=int(offerer.get("peek_hard_cap", 1000)),
+        job_url_budget=int(offerer.get("job_url_budget", 50000)),
     )
 
     OffererService(cfg, deriv, selector).run_forever()

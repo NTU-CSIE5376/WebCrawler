@@ -1,0 +1,9 @@
+# Enable matching offerer and crawler transports together after legacy work drains.
+services:
+  scheduler_control:
+    environment:
+      OFFERER_JOB_API_URL: http://api:8080
+  crawler:
+    environment:
+      IPC_JOB_INGEST_ENABLED: "true"
+      IPC_JOB_INGEST_RELEASE_ON_DOWNLOAD: "false"

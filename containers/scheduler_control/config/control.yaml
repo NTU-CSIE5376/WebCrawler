@@ -18,6 +18,14 @@ offerer:
   low_watermark_domains: 120
   per_domain_url_cap: 100
 
+  # The API path checks every five seconds. scan_interval_sec sizes each refill.
+  job_target_qps: 50
+  job_binary_ready_url_limit: 10000
+  job_url_budget: 50000
+  max_outstanding_job_urls: 100000
+  job_api_max_urls: 10000
+  job_probe_urls: 8
+
 
 postgres:
   dsn: "postgresql+psycopg2://yugabyte:yugabyte@172.16.191.3:5433/crawlerdb"
