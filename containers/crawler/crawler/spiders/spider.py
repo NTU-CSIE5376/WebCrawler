@@ -458,7 +458,10 @@ class HtmlSpider(scrapy.Spider):
         fetched_url = canonicalize_url(response.url)
         domain = self._extract_domain(fetched_url)
 
-        ctype = response.headers.get("Content-Type", b"").decode().lower()
+        # Header values are not UTF-8: servers put latin-1 or Shift-JIS file
+        # names in Content-Type. latin-1 maps every byte, and the media type
+        # we match is ASCII, so the check cannot fail on such bytes.
+        ctype = response.headers.get("Content-Type", b"").decode("latin-1").lower()
         if not any(t in ctype for t in ACCEPTED_CONTENT_TYPES):
             return PageItem(
                 url=url,
