@@ -7,9 +7,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from containers.scheduler_ingest.ingestor import db_ops as ingest_db_ops
-from containers.scheduler_ingest.ingestor.db_ops import (
-    IngestDB,
+from containers.scheduler_ingest.ingestor.discovery_ingestor import database as discovery_db
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import (
+    DiscoveryDatabase,
     _prefer_higher_parent,
 )
 
@@ -69,56 +69,45 @@ class AggregateLinksParentTest(unittest.TestCase):
             {**_link("https://x/p", discovered_from="mid", parent_page_score=0.5),
              "inlink_count_approx": 1},
         ]
-        out = IngestDB.aggregate_links(recs)
+        out = DiscoveryDatabase.aggregate_links(recs)
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["discovered_from"], "hi")
         self.assertEqual(out[0]["parent_page_score"], 0.8)
         self.assertEqual(out[0]["inlink_count_approx"], 3)
 
 
-class _NoFrozenCursor:
-    """Cursor stub: _bulk_links only touches it for the frozen-domains check,
-    which here returns no frozen domains."""
+class _ExistingLinkCursor:
+    """No frozen domains, and all requested URLs already exist."""
 
     def execute(self, sql, params=None):
-        pass
+        self.rows = [(url,) for url in params[0]] if sql.startswith("SELECT url FROM") else []
 
     def fetchall(self):
-        return []
+        return self.rows
 
 
-class BulkLinksUpsertSqlTest(unittest.TestCase):
-    def test_on_conflict_switches_parent_by_score(self):
-        db = IngestDB(Session=None)
+class DiscoveryUpdateSqlTest(unittest.TestCase):
+    def test_update_switches_parent_by_score(self):
+        db = DiscoveryDatabase(Session=None)
         captured = {}
 
-        def fake_execute_values(cur, sql, rows, page_size, fetch=False):
-            if fetch:  # the current-table UPSERT; the other call is the history insert
-                captured["sql"] = sql
-                return [(r[0], True) for r in rows]
-            return None
+        def fake_execute_values(cur, sql, rows, page_size, template):
+            captured["sql"] = sql
+            cur.rowcount = len(rows)
 
-        with patch.object(ingest_db_ops, "execute_values", fake_execute_values):
-            db._bulk_links(
-                cur=_NoFrozenCursor(),
+        with patch.object(discovery_db, "execute_values", fake_execute_values):
+            db.write_shard(
+                cur=_ExistingLinkCursor(),
                 shard_id=3,
                 items=[(0, _link("https://x/a", discovered_from="p", parent_page_score=0.5))],
             )
 
         sql = captured["sql"]
-        self.assertIn("ON CONFLICT (url) DO UPDATE SET", sql)
+        self.assertIn("UPDATE url_state_current_003", sql)
         # All three provenance columns switch on the same higher-score condition.
         for col in ("discovered_from =", "discovery_source_type =", "parent_page_score ="):
             self.assertIn(col, sql)
-        self.assertIn("EXCLUDED.parent_page_score > url_state_current_003.parent_page_score", sql)
-
-
-class _FakeResult:
-    def __init__(self, row):
-        self._row = row
-
-    def first(self):
-        return self._row
+        self.assertIn("incoming.parent_page_score > current_url.parent_page_score", sql)
 
 
 class _FakeSess:
@@ -128,7 +117,7 @@ class _FakeSess:
 
     def execute(self, stmt, params=None):
         self.captured = (str(stmt), params)
-        return _FakeResult(self.row)
+        return [(params["urls"][0], self.row.url_score)] if self.row else []
 
 
 class RouterParentUrlScoreTest(unittest.TestCase):
@@ -138,7 +127,7 @@ class RouterParentUrlScoreTest(unittest.TestCase):
     @staticmethod
     def _call(sess, shard_id, src_url):
         from containers.scheduler_ingest.router.service import RouterService
-        return RouterService._parent_url_score(None, sess, shard_id, src_url)
+        return RouterService._parent_scores(sess, {shard_id: [src_url]} if src_url else {}).get(src_url)
 
     def test_returns_parent_page_url_score_from_its_shard(self):
         sess = _FakeSess(SimpleNamespace(url_score=0.7))
@@ -146,7 +135,7 @@ class RouterParentUrlScoreTest(unittest.TestCase):
         self.assertEqual(score, 0.7)
         sql, params = sess.captured
         self.assertIn("FROM url_state_current_007", sql)  # zero-padded parent shard
-        self.assertEqual(params, {"url": "https://example.com/parent"})
+        self.assertEqual(params, {"urls": ["https://example.com/parent"]})
 
     def test_no_src_url_skips_query(self):
         sess = _FakeSess(SimpleNamespace(url_score=0.7))

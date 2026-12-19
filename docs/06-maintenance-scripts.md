@@ -58,7 +58,7 @@ root-level tests.
 - Adds `discovered_from VARCHAR` (nullable, no default) to all 256 shards of `url_state_current_{shard}` and `url_state_history_{shard}` (512 ALTERs total).
 - Idempotent via `IF NOT EXISTS`.
 - PG 11+ treats this as metadata-only, no table rewrite.
-- Phase 1 of NTU-CSIE5376/WebCrawler#6: ingestor `_bulk_links` writes the parent page URL on first discovery; `ON CONFLICT DO NOTHING` preserves the first writer.
+- Phase 1 of NTU-CSIE5376/WebCrawler#6: ingestor `DiscoveryDatabase.write_shard()` writes the parent page URL on first discovery; `ON CONFLICT DO NOTHING` preserves the first writer.
 
 ```bash
 uv run scripts/migrate_add_discovered_from.py [--dry-run]
@@ -329,7 +329,7 @@ Both workers emit structured events that the Loki driver labels by
 - One-time migration.
 - Adds `discovery_frozen BOOLEAN NOT NULL DEFAULT FALSE` to `domain_state`.
 - Idempotent via `IF NOT EXISTS`. PG 11+ treats this as metadata-only, no table rewrite.
-- Frontier budget flag: maintained by the `frontier_gc` program (see 2.2), read by ingestor `_bulk_links` to stop inserting new links for frozen domains. Run before deploying code that reads the column.
+- Frontier budget flag: maintained by the `frontier_gc` program (see 2.2), read by ingestor `DiscoveryDatabase.write_shard()` to stop inserting new links for frozen domains. Run before deploying code that reads the column.
 
 ```bash
 uv run scripts/migrate_add_discovery_frozen.py [--dry-run]
