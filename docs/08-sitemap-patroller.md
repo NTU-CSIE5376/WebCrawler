@@ -442,7 +442,7 @@ follow-up item (§8.10).
   out of T0/T1. Discover currently only INSERTs.
 - **`source` column traceability** — currently sitemap-discovered URLs
   land with `source = 0` (natural). Threading `source =
-  SOURCE_SITEMAP` through the `_bulk_links` upsert would let queries
+  SOURCE_SITEMAP` through the discovery write path would let queries
   separate the two cohorts directly in `url_state_current_*`.
 - **Dedicated Grafana dashboard JSON** — provision a panel set
   (rows-due, urls-emitted, error mix, per-domain top-K) into

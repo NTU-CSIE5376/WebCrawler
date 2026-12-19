@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+from libs.ipc.parquet import ParquetBatchWriter, read_routed_records
 from containers.scheduler_ingest.router import service as router_service
 from containers.scheduler_ingest.router.service import (
     RouterConfig,
@@ -50,6 +51,11 @@ class ResolveCapTest(unittest.TestCase):
         raw = {"max_same_domain_outlinks": 2000}
         self.assertEqual(resolve_same_domain_cap(raw, 4, env={"ROUTER_MAX_SAME_DOMAIN_OUTLINKS": "0"}), 0)
         self.assertEqual(resolve_same_domain_cap({}, 4, env={"ROUTER_MAX_SAME_DOMAIN_OUTLINKS": "2000"}), 2000)
+
+    def test_uses_process_environment_when_no_override_is_supplied(self):
+        with patch.dict("os.environ", {"ROUTER_MAX_SAME_DOMAIN_OUTLINKS": "20",
+                                       "ROUTER_SAME_DOMAIN_CAP_ROUTERS": ""}):
+            self.assertEqual(resolve_same_domain_cap({}, 4), 20)
 
     def test_canary_router_list(self):
         env = {"ROUTER_MAX_SAME_DOMAIN_OUTLINKS": "2000", "ROUTER_SAME_DOMAIN_CAP_ROUTERS": "4,7"}
@@ -134,7 +140,7 @@ def _make_service(tmp: Path, cap: int, split_subdomains=frozenset()) -> RouterSe
     svc.stats = _NullStats()
     svc._domain_cache = {}
     svc._domain_cache_born = 0.0
-    svc._made_dirs = set()
+    svc.parquet_writer = ParquetBatchWriter(cfg.router_id)
     svc._parent_url_score = lambda sess, shard_id, src_url: 0.25
     svc._domain_cache_for_folder = lambda: {}
     return svc
@@ -148,10 +154,9 @@ def _route(svc: RouterService, tmp: Path, page: dict):
     with patch.object(router_service, "DomainResolver", _FakeResolver):
         svc.process_folder(folder)
     content, discovery = [], []
-    for f in sorted(tmp.glob("ingestor_*/**/*.jsonl")):
-        for line in f.read_text().splitlines():
-            rec = json.loads(line)
-            (content if "content_hash" in rec else discovery).append(rec)
+    for bucket in sorted(tmp.glob("ingestor_*/*/*")):
+        content.extend(read_routed_records(bucket, "content"))
+        discovery.extend(read_routed_records(bucket, "discovery"))
     return content, discovery
 
 
