@@ -121,6 +121,7 @@ COOKIES_ENABLED = False
 #HTTPCACHE_POLICY = "scrapy.extensions.httpcache.RFC2616Policy"
 
 # Memory & stats logging
+
 EXTENSIONS = {
     "scrapy.extensions.throttle.AutoThrottle": None,
     "crawler.autothrottle.SiteAutoThrottle": 500,
@@ -134,13 +135,15 @@ ITEM_PIPELINES = {
 
 IPC_JOB_INGEST_ENABLED = os.getenv("IPC_JOB_INGEST_ENABLED", "false").lower() == "true"
 URL_QUEUE_TEMPLATE = "/data/ipc/url_queue/crawler_{id:02d}"
+# Overlap ingest downloads with bounded parsing, output, and job acknowledgements.
+IPC_JOB_INGEST_RELEASE_ON_DOWNLOAD = _env_bool("IPC_JOB_INGEST_RELEASE_ON_DOWNLOAD", False)
 RESULT_DIR_TEMPLATE = "/data/ipc/crawl_result/crawler_{id:02d}"
 # Transport location and resource limits belong to the crawler. Per-job output
 # destinations arrive in the queue payload, without reading API configuration.
 MANUAL_BULK_CRAWL_QUEUE_DIR = os.getenv(
     "CRAWLER_MANUAL_BULK_CRAWL_QUEUE_DIR", "/data/manual_bulk_crawls/pending",
 )
-MANUAL_BULK_CRAWL_MAX_ACTIVE_JOBS = int(os.getenv("CRAWLER_MANUAL_BULK_CRAWL_MAX_ACTIVE_JOBS", "64"))
+MANUAL_BULK_CRAWL_MAX_ACTIVE_JOBS = int(os.getenv("CRAWLER_MANUAL_BULK_CRAWL_MAX_ACTIVE_JOBS", "12000"))
 # Outstanding manual requests per host: latency / delay rounded up, plus this headroom.
 MANUAL_BULK_CRAWL_HOST_HEADROOM = int(os.getenv("CRAWLER_MANUAL_BULK_CRAWL_HOST_HEADROOM", "1"))
 INTERVAL_MINUTES = 10

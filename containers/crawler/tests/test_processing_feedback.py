@@ -35,3 +35,33 @@ def test_successful_response_rate_distinguishes_terminal_job_outcomes():
     assert domains["1"]["samples"] == 3
     assert domains["1"]["successful_response_qps"] == 0
     assert domains["2"]["successful_response_qps"] == .5
+    assert domains["1"]["active_successful_response_qps"] == 0
+
+
+def test_active_successful_response_rate_merges_parallel_work_and_excludes_idle_gaps():
+    feedback = ProcessingFeedback(window_sec=60)
+    feedback.admitted(1, 2, now=10)
+    # The two successful requests overlap. The failed request still consumes time.
+    feedback.completed(1, 2, http_success=True, now=12)
+    feedback.completed(1, 2, http_success=True, now=13)
+    feedback.admitted(1, 1, now=30)
+    feedback.completed(1, 1, http_success=False, now=31)
+
+    domain = feedback.snapshot(now=50)["domains"]["1"]
+
+    assert domain["successful_response_qps"] == 2 / 40
+    assert domain["active_successful_response_qps"] == 2 / 4
+
+
+def test_crawler_rate_counts_all_successes_over_one_window():
+    feedback = ProcessingFeedback(window_sec=4, max_domains=1, max_samples=1)
+    assert feedback.crawler_successful_response_qps(now=10) is None
+    for now in (10, 10.1, 10.2, 11):
+        feedback.completed(1, 1, http_success=True, now=now)
+    feedback.completed(2, 1, http_success=True, now=12)
+    feedback.completed(2, 1, http_success=False, now=13)
+    feedback.completed(2, 1, http_success=True, now=14)
+
+    assert feedback.crawler_successful_response_qps(now=14.5) == 5 / 4
+    assert feedback.crawler_successful_response_qps(now=15) == 3 / 4
+    assert feedback.crawler_successful_response_qps(now=19) == 0

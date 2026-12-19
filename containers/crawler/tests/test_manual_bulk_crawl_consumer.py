@@ -11,6 +11,9 @@ from scrapy.core.downloader import Downloader
 from scrapy.http import HtmlResponse
 from scrapy.settings import Settings
 from scrapy.utils.test import get_crawler
+from twisted import internet
+from twisted.internet.defer import Deferred, maybeDeferred
+from twisted.python.filepath import FilePath
 
 from containers.crawler.crawler.manual_bulk_crawls import ManualBulkCrawlConsumer
 from containers.crawler.crawler.site_policies import SitePolicies
@@ -20,6 +23,9 @@ from libs.ipc.manual_bulk_crawl import next_batch, prepare_job, job_status
 
 @pytest.fixture
 def queue(tmp_path, monkeypatch):
+    from containers.crawler.crawler import manual_bulk_crawls as feeder
+
+    monkeypatch.setattr(feeder, "deferToThread", maybeDeferred)
     pending = tmp_path / "pending"
     pending.mkdir()
 
@@ -146,6 +152,57 @@ def test_empty_queue_is_not_rescanned_by_each_outstanding_response(queue, monkey
         assert not consumer.inflight
         consumer.poll()
         assert scan.call_count == 3
+    finally:
+        consumer.close()
+
+
+def test_manifest_publication_wakes_only_its_assigned_consumer(queue, monkeypatch):
+    enqueue, factory, root = queue
+    consumer, requests = factory()
+    notifier = Mock()
+    moved_to = 0x80
+    monkeypatch.setattr(internet, "inotify", SimpleNamespace(
+        INotify=Mock(return_value=notifier), INotifyError=type("INotifyError", (Exception,), {}),
+        IN_MOVED_TO=moved_to, IN_DELETE_SELF=0x400, IN_UNMOUNT=0x2000, IN_IGNORED=0x8000,
+    ), raising=False)
+    consumer.job_arrival = Mock()
+    try:
+        consumer._watch_job_publications()
+        assert notifier.watch.call_args.args[0].path == str(root / "pending")
+        callback, = notifier.watch.call_args.kwargs["callbacks"]
+        consumer.job_arrival.schedule.reset_mock()
+        accepted = enqueue("a" * 32, 1)
+        callback(None, FilePath(str(accepted.with_suffix(".json.tmp"))), moved_to)
+        callback(None, FilePath(str(accepted.with_name("b" * 32 + ".json"))), moved_to)
+        consumer.job_arrival.schedule.assert_not_called()
+
+        consumer.next_job_scan = float("inf")
+        callback(None, FilePath(str(accepted)), moved_to)
+        consumer.job_arrival.schedule.assert_called_once_with()
+        consumer._refill_on_job_arrival()
+        assert [request.meta["manual_bulk_crawl_job_id"] for request in requests] == ["a" * 32]
+    finally:
+        consumer.close()
+    notifier.loseConnection.assert_called_once_with()
+
+
+def test_reconciliation_recovers_job_when_no_notification_arrives(queue, monkeypatch):
+    from containers.crawler.crawler import manual_bulk_crawls as feeder
+
+    enqueue, factory, _ = queue
+    consumer, requests = factory()
+    consumer.job_watch = Mock()
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(feeder, "monotonic", clock)
+    try:
+        consumer.poll()
+        enqueue("a", 1)
+        clock.return_value = 101.0
+        consumer.poll()
+        assert not requests
+        clock.return_value = 100 + feeder.JOB_RECONCILE_SECONDS
+        consumer.poll()
+        assert [request.meta["manual_bulk_crawl_job_id"] for request in requests] == ["a"]
     finally:
         consumer.close()
 
@@ -675,13 +732,13 @@ def test_language_hosts_share_configured_slot_backlog_and_dispatch_cap(queue, fa
         shared.jitter = 0
         consumer._refresh_ready()
         assert len(shared.pending) == 6
-        assert consumer.ready["wikipedia"] == 60
+        assert consumer.ready["fetch"]["wikipedia"] == 60
 
         consumer.refill()
         assert len(requests) == 3  # Two Wikipedia URLs plus the unrelated host.
         assert shared.outstanding == 2
         assert len(shared.pending) == 4
-        assert "wikipedia" not in consumer.ready
+        assert "wikipedia" not in consumer.ready["fetch"]
         assert all("download_slot" not in request.meta for request in requests)
         # Once language hosts share a slot, completions can admit the next
         # language/job while retaining the original job and result index.
@@ -725,7 +782,7 @@ def test_shared_slot_uses_live_autothrottle_delay_for_service_time(queue):
         consumer._load_jobs()
         consumer.domains["wikipedia"].jitter = 0
         consumer._refresh_ready()
-        assert consumer.ready["wikipedia"] == 20
+        assert consumer.ready["fetch"]["wikipedia"] == 20
         consumer.refill()
         assert requests[0].url == "https://en.wikipedia.org/wiki/0"
         live.delay = 0
@@ -958,16 +1015,34 @@ def test_priority_updates_replace_entries_and_capped_domains_leave_queue(queue):
         for latency in range(1, 101):
             consumer.domains["a.example"].latency = latency
             consumer._refresh_ready(["a.example"])
-            assert set(consumer.ready) == {"a.example", "b.example"}
+            assert set(consumer.ready["fetch"]) == {"a.example", "b.example"}
         consumer.refill()
         assert requests[0].url == "https://a.example/0"
-        assert "a.example" not in consumer.ready, "The domain is at its prefetch cap"
+        assert "a.example" not in consumer.ready["fetch"], "The domain is at its prefetch cap"
 
         # A changed estimate must replace the previous priority on completion.
         consumer.domains["a.example"].latency = 0.01
         complete(consumer, requests[0])
         assert requests[1].url == "https://b.example/0"
-        assert set(consumer.ready) == {"a.example"}
+        assert set(consumer.ready["fetch"]) == {"a.example"}
+    finally:
+        consumer.close()
+
+
+def test_releasing_shared_capacity_does_not_rescan_unrelated_sites(queue):
+    enqueue, factory, _ = queue
+    enqueue("many-sites", urls=[f"https://site{i}.example/{j}" for i in range(100) for j in range(3)])
+    consumer, requests = factory(concurrency=4, domain_concurrency=1)
+    try:
+        consumer.poll()
+        assert len(requests) == 4
+        assert len(consumer.ready["fetch"]) == 96
+        consumer._domain_limits = Mock(wraps=consumer._domain_limits)
+
+        complete(consumer, requests[0])
+
+        assert len(requests) == 5
+        assert consumer._domain_limits.call_count == 3
     finally:
         consumer.close()
 
@@ -997,12 +1072,14 @@ def test_ingest_job_holds_capacity_until_output_acknowledgement(queue):
         consumer.close()
 
 
-def test_ingest_output_failure_retries_only_unacknowledged_urls(queue):
+@pytest.mark.parametrize("release_on_download", [False, True])
+def test_ingest_output_failure_retries_only_unacknowledged_urls(queue, release_on_download):
     import asyncio
     from unittest.mock import AsyncMock
     enqueue, factory, root = queue
     path = enqueue("ingest", 2, processing_mode="ingest")
     consumer, requests = factory(concurrency=1)
+    consumer.release_ingest_on_download = release_on_download
     consumer.spider.parse = AsyncMock(side_effect=lambda r: [{"url": r.url, "content": "html"}])
     try:
         consumer.poll()
@@ -1021,12 +1098,14 @@ def test_ingest_output_failure_retries_only_unacknowledged_urls(queue):
         consumer.close()
 
 
-def test_ingest_parse_failure_leaves_job_retryable(queue):
+@pytest.mark.parametrize("release_on_download", [False, True])
+def test_ingest_parse_failure_leaves_job_retryable(queue, release_on_download):
     import asyncio
     from unittest.mock import AsyncMock
     enqueue, factory, _ = queue
     path = enqueue("ingest", 1, processing_mode="ingest")
     consumer, requests = factory(concurrency=1)
+    consumer.release_ingest_on_download = release_on_download
     consumer.spider.parse = AsyncMock(side_effect=ValueError("parser failed"))
     try:
         consumer.poll()
@@ -1040,11 +1119,13 @@ def test_ingest_parse_failure_leaves_job_retryable(queue):
         consumer.close()
 
 
-def test_ingest_network_failure_is_acknowledged_after_failure_record_is_saved(queue):
+@pytest.mark.parametrize("release_on_download", [False, True])
+def test_ingest_network_failure_is_acknowledged_after_failure_record_is_saved(queue, release_on_download):
     from twisted.python.failure import Failure
     enqueue, factory, root = queue
     enqueue("ingest", 1, processing_mode="ingest")
     consumer, requests = factory(concurrency=1)
+    consumer.release_ingest_on_download = release_on_download
     consumer.spider.errback = Mock(return_value=[{"content": None, "fail_reason": "TimeoutError"}])
     try:
         consumer.poll()
@@ -1056,6 +1137,109 @@ def test_ingest_network_failure_is_acknowledged_after_failure_record_is_saved(qu
         result = json.loads((root / "results/ingest/crawler_00/00000.json").read_text())
         assert result["error"] == "TimeoutError" and result["status_code"] is None
         assert not consumer.inflight
+    finally:
+        consumer.close()
+
+
+def test_ingest_refills_downloads_before_output_but_bounds_waiting_work(queue):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    enqueue, factory, root = queue
+    enqueue("ingest", 6, processing_mode="ingest")
+    consumer, requests = factory(concurrency=2)
+    consumer.release_ingest_on_download = True
+    consumer.spider.parse = AsyncMock(side_effect=lambda r: [{"url": r.url}])
+
+    def downloaded(position):
+        request = requests[position]
+        return asyncio.run(consumer.parse_ingest(HtmlResponse(request.url, request=request)))[0]
+
+    try:
+        consumer.poll()
+        assert len(requests) == 2
+        first = downloaded(0)
+        assert len(requests) == 3
+        assert consumer.processing_ingest == 1
+        assert not (root / "results/ingest/crawler_00/00000.json").exists()
+
+        second = downloaded(1)
+        third = downloaded(2)
+        assert len(requests) == 3
+        assert consumer.processing_ingest == 3
+        assert not consumer.inflight_domains
+
+        consumer.item_saved(first)
+        assert len(requests) == 3
+        consumer.item_saved(second)
+        assert len(requests) == 5
+        consumer.item_saved(third)
+        for position in range(3, 6):
+            consumer.item_saved(downloaded(position))
+        assert not consumer.inflight and not consumer.inflight_domains
+    finally:
+        consumer.close()
+
+
+@pytest.mark.parametrize("first_outcome", ["saved", "cancelled", "storage_error"])
+def test_ingest_checkpoint_writes_are_serial_and_hold_processing_credits(queue, monkeypatch, first_outcome):
+    from containers.crawler.crawler import manual_bulk_crawls as feeder
+
+    enqueue, factory, root = queue
+    enqueue("ingest", 2, processing_mode="ingest")
+    consumer, requests = factory(concurrency=2)
+    consumer.release_ingest_on_download = True
+    writes = []
+
+    def defer_write(write, *args, **kwargs):
+        deferred = Deferred()
+        writes.append((deferred, write, args, kwargs))
+        return deferred
+
+    def finish_write(index):
+        deferred, write, args, kwargs = writes[index]
+        write(*args, **kwargs)
+        deferred.callback(None)
+
+    monkeypatch.setattr(feeder, "deferToThread", defer_write)
+    try:
+        consumer.poll()
+        for request in requests:
+            consumer._ingest_download_finished(request.meta)
+        items = [{"ingest_job": consumer._item_context(request)} for request in requests]
+        first, second = [consumer.item_saved(item) for item in items]
+        completed = []
+        first.addCallback(lambda _: completed.append(0))
+        second.addCallback(lambda _: completed.append(1))
+        assert consumer.item_saved(items[0]) is None
+        assert len(writes) == 1
+        assert consumer.processing_ingest == 2
+        assert completed == []
+        if first_outcome == "storage_error":
+            writes[0][0].errback(OSError("write failed"))
+            assert len(writes) == 1
+            assert consumer.processing_ingest == 0
+            assert sorted(completed) == [0, 1]
+            retry = next_batch(root / "pending")
+            assert retry.remaining == {0, 1}
+            retry.close()
+            return
+        if first_outcome == "cancelled":
+            first.addErrback(lambda _: completed.append("cancelled"))
+            first.cancel()
+            assert len(writes) == 1
+            assert consumer.processing_ingest == 2
+
+        finish_write(0)
+        assert len(writes) == 2
+        assert consumer.processing_ingest == 1
+        first_result = "cancelled" if first_outcome == "cancelled" else 0
+        assert completed == [first_result]
+        finish_write(1)
+        progress = root / "results/ingest/crawler_00/progress.json"
+        assert json.loads(progress.read_text())["completed_urls"] == 2
+        assert consumer.processing_ingest == 0
+        assert completed == [first_result, 1]
     finally:
         consumer.close()
 
@@ -1152,6 +1336,7 @@ def test_feedback_splits_site_and_shared_blocking_by_domain(queue):
             "site_blocked_urls": 3,
             "downloader_blocked_urls": 0,
             "processing_blocked_urls": 3,
+            "awaiting_output_urls": 0,
             "downloader_saturated": True,
             "processing_saturated": True,
         }
