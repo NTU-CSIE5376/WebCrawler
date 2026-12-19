@@ -9,10 +9,10 @@ from unittest.mock import patch
 
 import joblib
 
-from containers.scheduler_ingest.ingestor import db_ops as ingest_db_ops
-from containers.scheduler_ingest.ingestor import main as ingest_main
+from containers.scheduler_ingest.ingestor.discovery_ingestor import database as ingest_db_ops
+from containers.scheduler_ingest.ingestor.libs import config as ingest_main
 from containers.scheduler_ingest.ingestor import write_time_rescore as wtr
-from containers.scheduler_ingest.ingestor.db_ops import IngestDB
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
 from tests.test_mgl_pself_v2_runtime import _synthetic_artifact
 
 P = "https://a.com/"
@@ -86,20 +86,27 @@ class _FailsOnSecondCall(_V2):
 
 def _run(items, existing, v2=True, rescore=True, timeout=10.0, min_dlogit=0.1, ranker_cls=_V2):
     ranker = ranker_cls() if v2 else None
-    db = IngestDB(Session=None, inline_ranker=None, inline_score_timeout_sec=timeout,
+    db = DiscoveryDatabase(Session=None, inline_ranker=None, inline_score_timeout_sec=timeout,
                   mgl_v2_ranker=ranker, rescore_existing=rescore, score_change_min_dlogit=min_dlogit)
-    cap = {}
+    cap = {"sql": "", "history_rows": []}
+    rows = {}
 
-    def fake_execute_values(cur, sql, rows, page_size, fetch=False):
+    def fake_execute_values(cur, sql, values, page_size, fetch=False, template=None):
+        cap["sql"] += sql
         if fetch:
-            cap["sql"], cap["rows"] = sql, rows
-            return [(r[0],) for r in rows]
-        cap["history_rows"] = rows
+            rows.update((row[0], row) for row in values)
+            return [(row[0],) for row in values]
+        if sql.lstrip().startswith("UPDATE"):
+            cur.rowcount = len(values)
+            for row in values:
+                score, scored_at = row[7:9] if len(row) > 7 else (None, None)
+                rows[row[0]] = (row[0], None, None, score, scored_at)
+        else:
+            cap["history_rows"] = values
 
     cur = _Cursor(existing)
     with patch.object(ingest_db_ops, "execute_values", fake_execute_values):
-        db._bulk_links(cur=cur, shard_id=9, items=list(enumerate(items)))
-    rows = {r[0]: r for r in cap["rows"]}  # (url, did, dscore, url_score, url_score_at, ...)
+        db.write_shard(cur=cur, shard_id=9, items=list(enumerate(items)))
     return ranker, rows, cap
 
 
@@ -135,7 +142,7 @@ class BulkLinksMglV2Test(unittest.TestCase):
         self.assertEqual(merged["inlink_count_approx"], 3)
         self.assertEqual(merged["anchor_text"], "Old")     # first anchor sticks, as in the upsert
         self.assertIn("should_crawl IS NOT FALSE", cap["sql"])
-        self.assertIn("COALESCE(url_state_current_009.url_score, 0) <= 1.0", cap["sql"])
+        self.assertIn("COALESCE(current_url.url_score, 0) <= 1.0", cap["sql"])
         # history only for inserted rows
         self.assertEqual([r[0] for r in cap["history_rows"]], [P + "new"])
 

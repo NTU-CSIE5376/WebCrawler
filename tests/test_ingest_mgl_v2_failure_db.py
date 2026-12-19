@@ -20,8 +20,8 @@ from psycopg2 import sql
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from containers.scheduler_ingest.ingestor import db_ops as ingest_db_ops
-from containers.scheduler_ingest.ingestor.db_ops import IngestDB
+from containers.scheduler_ingest.ingestor.discovery_ingestor import database as ingest_db_ops
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
 
 SHARD = 9
 P = "https://fail-test.invalid/"
@@ -104,7 +104,7 @@ class IngestMglV2FailureCommitTest(unittest.TestCase):
         )
 
     def _ingest(self, model):
-        db = IngestDB(sessionmaker(bind=self.engine, autoflush=False), inline_score_timeout_sec=10.0,
+        db = DiscoveryDatabase(sessionmaker(bind=self.engine, autoflush=False), inline_score_timeout_sec=10.0,
                       mgl_v2_ranker=model, rescore_existing=True, score_change_min_dlogit=0.1)
         recs = [_link(P + "existing"), _link(P + "new-a", inl=2, anchor="big news"), _link(P + "new-b")]
         with self.assertLogs(ingest_db_ops.LOGGER, level="ERROR") as logs:

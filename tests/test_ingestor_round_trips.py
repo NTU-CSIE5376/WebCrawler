@@ -3,16 +3,20 @@ extra round trip per shard per batch shows up directly in ingest lag. These
 tests pin how many lookups each bulk path issues."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import tempfile
 import unittest
+from collections import Counter
 from unittest.mock import MagicMock, patch
 
-from containers.scheduler_ingest.ingestor import db_ops as ingest_db_ops
-from containers.scheduler_ingest.ingestor.db_ops import IngestDB
-from containers.scheduler_ingest.ingestor import service as ingest_service
-from containers.scheduler_ingest.ingestor.service import IngestService
+from containers.scheduler_ingest.ingestor.content_ingestor import database as content_db
+from containers.scheduler_ingest.ingestor.content_ingestor.database import BATCH_SIZE, ContentDatabase
+from containers.scheduler_ingest.ingestor.discovery_ingestor import database as discovery_db
+from containers.scheduler_ingest.ingestor.discovery_ingestor.database import DiscoveryDatabase
+from containers.scheduler_ingest.ingestor.discovery_ingestor.service import DiscoveryIngestor
+from containers.scheduler_ingest.ingestor.content_ingestor.service import ContentIngestor
+from containers.scheduler_ingest.tests.helpers.parquet_records import write_records
+from containers.scheduler_ingest.ingestor.libs.worker import Checkpoint, ShardWriter
 
 
 class _Cursor:
@@ -22,10 +26,13 @@ class _Cursor:
         self.existing = dict(existing or {})
         self.frozen = set(frozen)
         self.sql = []
+        self.join_batch_sizes = []
         self._rows = []
 
     def execute(self, sql, params=None):
         self.sql.append(sql)
+        if sql.startswith("SET LOCAL yb_bnl_batch_size"):
+            self.join_batch_sizes.extend(params)
         if sql.startswith("SELECT url, content_hash FROM"):
             self._rows = [(u, self.existing[u]) for u in params[0] if u in self.existing]
         elif sql.startswith("SELECT url FROM"):
@@ -63,23 +70,25 @@ def _result(url, status="ok", content_hash="h-new"):
     }
 
 
-def _fake_execute_values(captured):
+def _fake_execute_values(captured, insert_conflicts=(), missing_updates=()):
     def fake(cur, sql, rows, page_size, fetch=False, template=None):
         captured.append((sql, rows))
+        if sql.lstrip().startswith("UPDATE url_state_current"):
+            cur.rowcount = sum(r[0] not in missing_updates for r in rows)
         if fetch:
             if "RETURNING url\n" in sql:
-                return [(r[0],) for r in rows]
+                return [(r[0],) for r in rows if r[0] not in insert_conflicts]
             return [tuple(r) for r in rows]
         return None
     return fake
 
 
 class BulkLinksRoundTripTest(unittest.TestCase):
-    def _run(self, items, cur, ranker=None):
-        db = IngestDB(Session=None, inline_ranker=ranker)
+    def _run(self, items, cur, ranker=None, **write_races):
+        db = DiscoveryDatabase(Session=None, inline_ranker=ranker, yb_bnl_batch_size=8192)
         captured = []
-        with patch.object(ingest_db_ops, "execute_values", _fake_execute_values(captured)):
-            out = db._bulk_links(cur=cur, shard_id=1, items=list(enumerate(items)))
+        with patch.object(discovery_db, "execute_values", _fake_execute_values(captured, **write_races)):
+            out = db.write_shard(cur=cur, shard_id=1, items=list(enumerate(items)))
         return dict(out), captured
 
     def test_inline_ranker_shares_the_existence_lookup(self):
@@ -90,17 +99,38 @@ class BulkLinksRoundTripTest(unittest.TestCase):
         self.assertEqual(len(cur.lookups()), 1)
         self.assertEqual(ranker.calls, [[new]])
         self.assertEqual(result, {0: False, 1: True})
+        inserts = [rows for sql, rows in captured if "ON CONFLICT (url) DO NOTHING" in sql]
+        updates = [rows for sql, rows in captured if sql.lstrip().startswith("UPDATE")]
+        self.assertEqual([[row[0] for row in rows] for rows in inserts], [[new]])
+        self.assertEqual([[row[0] for row in rows] for rows in updates], [[old]])
+        self.assertEqual(cur.join_batch_sizes, [8192])
         history = [rows for sql, rows in captured if "url_state_history" in sql]
         self.assertEqual([r[0] for r in history[0]], [new])
+
+    def test_skips_and_logs_both_lookup_write_races(self):
+        deleted, competing, new = ("https://a.example/" + p for p in ("deleted", "competing", "new"))
+        cur = _Cursor(existing={deleted: None})
+        with self.assertLogs("ingestor", level="WARNING") as logs:
+            result, captured = self._run(
+                [_link(deleted), _link(competing), _link(new)], cur,
+                insert_conflicts={competing}, missing_updates={deleted},
+            )
+        self.assertEqual(result, {0: False, 1: False, 2: True})
+        self.assertEqual(len(captured), 3)
+        self.assertEqual([r[0] for r in captured[-1][1]], [new])
+        warning, = logs.records
+        self.assertEqual(warning.event, "ingest.discovery_write_skipped")
+        self.assertEqual((warning.shard_id, warning.insert_conflicts, warning.missing_updates), (1, 1, 1))
 
     def test_without_ranker_one_lookup(self):
         cur = _Cursor()
         result, _ = self._run([_link("https://a.example/x")], cur)
         self.assertEqual(len(cur.lookups()), 1)
         self.assertEqual(result, {0: True})
+        self.assertEqual(cur.join_batch_sizes, [])
 
     def test_frozen_domains_are_cached_between_batches(self):
-        db = IngestDB(Session=None)
+        db = DiscoveryDatabase(Session=None)
         cur = _Cursor(frozen={9})
         self.assertEqual(db._frozen_domains(cur, {7, 9}), {9})
         self.assertEqual(db._frozen_domains(cur, {7, 9}), {9})
@@ -111,13 +141,13 @@ class BulkLinksRoundTripTest(unittest.TestCase):
         self.assertEqual(len([s for s in cur.sql if "discovery_frozen" in s]), 2)
 
     def test_frozen_cache_expires(self):
-        db = IngestDB(Session=None)
+        db = DiscoveryDatabase(Session=None)
         cur = _Cursor(frozen={9})
-        with patch.object(ingest_db_ops.time, "monotonic", return_value=1000.0):
+        with patch.object(discovery_db.time, "monotonic", return_value=1000.0):
             self.assertEqual(db._frozen_domains(cur, {9}), {9})
         cur.frozen = set()
-        later = 1000.0 + ingest_db_ops.FROZEN_DOMAIN_CACHE_TTL_SEC
-        with patch.object(ingest_db_ops.time, "monotonic", return_value=later):
+        later = 1000.0 + discovery_db.FROZEN_DOMAIN_CACHE_TTL_SEC
+        with patch.object(discovery_db.time, "monotonic", return_value=later):
             self.assertEqual(db._frozen_domains(cur, {9}), set())
 
     def test_frozen_links_are_dropped(self):
@@ -126,8 +156,8 @@ class BulkLinksRoundTripTest(unittest.TestCase):
             [_link("https://f.example/a", domain_id=9), _link("https://a.example/b")], cur,
         )
         self.assertEqual(result, {0: False, 1: True})
-        upsert_rows = [rows for sql, rows in captured if "RETURNING url\n" in sql][0]
-        self.assertEqual([r[0] for r in upsert_rows], ["https://a.example/b"])
+        insert_rows = [rows for sql, rows in captured if "RETURNING url\n" in sql][0]
+        self.assertEqual([r[0] for r in insert_rows], ["https://a.example/b"])
 
 
 class BulkResultsRoundTripTest(unittest.TestCase):
@@ -137,7 +167,7 @@ class BulkResultsRoundTripTest(unittest.TestCase):
         fresh = "https://a.example/fresh"
         failed = "https://a.example/failed"
         cur = _Cursor(existing={same: "h-same", changed: "h-old", failed: None})
-        db = IngestDB(Session=None)
+        db = ContentDatabase(Session=None)
         captured = []
         items = [
             _result(same, content_hash="h-same"),
@@ -145,7 +175,7 @@ class BulkResultsRoundTripTest(unittest.TestCase):
             _result(fresh),
             _result(failed, status="fail"),
         ]
-        with patch.object(ingest_db_ops, "execute_values", _fake_execute_values(captured)):
+        with patch.object(content_db, "execute_values", _fake_execute_values(captured)):
             out = dict(db._bulk_results_unique(cur, 1, list(enumerate(items))))
         self.assertEqual(len(cur.lookups()), 1)
         self.assertEqual(
@@ -155,50 +185,45 @@ class BulkResultsRoundTripTest(unittest.TestCase):
 
 
 class FolderBatchingRoundTripTest(unittest.TestCase):
-    def test_accumulates_files_and_flushes_each_folder(self):
-        db = MagicMock()
-        db.aggregate_links.side_effect = IngestDB.aggregate_links
+    def test_accumulates_files_and_flushes_before_advancing_checkpoint(self):
+        db, stats = MagicMock(), MagicMock()
         batches = []
-
-        def process_batch(batch):
-            batches.append(batch)
-            return [True] * len(batch)
-
-        db.process_batch.side_effect = process_batch
-        stats = MagicMock()
-        with tempfile.TemporaryDirectory() as tmp, patch.object(ingest_service, "BATCH_SIZE", 4):
+        db.process_batch.side_effect = lambda rows: batches.append(rows) or [True]*len(rows)
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            svc = IngestService(0, db, stats)
+            checkpoint = Checkpoint(root/'discovery.json', root/'legacy.json', root/'content.json')
+            svc = DiscoveryIngestor(ShardWriter(db, 0, 16, root/'locks', True), stats,
+                                   checkpoint, distinct_url_limit=4)
             for folder_id in range(2):
                 folder = root / str(folder_id)
-                folder.mkdir()
                 for file_id in range(2):
-                    recs = [
-                        _link(f"https://a.example/{folder_id}/{file_id}/{i}")
-                        for i in range(3)
-                    ]
-                    (folder / f"{file_id}.jsonl").write_text(
-                        "".join(json.dumps(rec) + "\n" for rec in recs), encoding="utf-8",
-                    )
-                svc.process_folder(folder)
-                # The two files combine into one full batch and a flushed tail;
-                # that tail must never carry into the next folder.
-                self.assertEqual(
-                    [len(batch) for batch in batches], [4, 2] * (folder_id + 1),
-                )
-                self.assertEqual(stats.write.call_args.kwargs["counters"]["new_links"], 6)
-        self.assertEqual(len({rec["url"] for batch in batches for rec in batch}), 12)
+                    write_records(folder, [_link(f"https://a.example/{folder_id}/{file_id}/{i}")
+                                           for i in range(3)])
+                svc.process_folder(folder, '20261128', f'{folder_id*10:04d}')
+                # Full batches flush early; discovery tails may span folders.
+                if folder_id == 0:
+                    self.assertEqual([len(b) for b in batches], [4])
+                    self.assertIsNone(checkpoint.progress.state['date'])
+            svc.close()
+            self.assertEqual([len(b) for b in batches], [4, 4, 4])
+            self.assertTrue(checkpoint.progress.seen('20261128', '0010'))
+        self.assertEqual(len({r['url'] for b in batches for r in b}), 12)
 
-    def _process_folder(self, db, recs, batch_size=ingest_db_ops.BATCH_SIZE):
+    def _process_folder(self, db, recs, batch_size=BATCH_SIZE):
         stats = MagicMock()
         with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            (folder / "records.jsonl").write_text(
-                "".join(json.dumps(rec) + "\n" for rec in recs), encoding="utf-8",
-            )
-            with patch.object(ingest_service, "BATCH_SIZE", batch_size):
-                IngestService(ingestor_id=0, db=db, stats=stats).process_folder(folder)
-        return stats.write.call_args.kwargs
+            root = Path(tmp)
+            folder = root/'input'
+            write_records(folder, recs)
+            checkpoint = Checkpoint(root/'discovery.json', root/'legacy.json', root/'content.json')
+            svc = DiscoveryIngestor(ShardWriter(db, 0, 16, root/'locks', True), stats,
+                                   checkpoint, distinct_url_limit=batch_size)
+            svc.process_folder(folder, '20261128', '0000')
+            svc.close()
+        counters = Counter()
+        for call in stats.write.call_args_list:
+            counters.update(call.kwargs['counters'])
+        return {'counters': counters}
 
     def test_interleaved_shards_fill_batches_and_reduce_database_calls(self):
         cur = _Cursor()
@@ -207,15 +232,15 @@ class FolderBatchingRoundTripTest(unittest.TestCase):
         session_factory = MagicMock()
         session_factory.return_value = session
         ranker = _Ranker()
-        db = IngestDB(Session=session_factory, inline_ranker=ranker)
-        batch_size = ingest_db_ops.BATCH_SIZE
+        db = DiscoveryDatabase(Session=session_factory, inline_ranker=ranker)
+        batch_size = BATCH_SIZE
         recs = [
             {**_link(f"https://a.example/{sid}/{i}"), "shard_id": sid}
             for i in range(batch_size)
             for sid in range(16)
         ]
         captured = []
-        with patch.object(ingest_db_ops, "execute_values", _fake_execute_values(captured)):
+        with patch.object(discovery_db, "execute_values", _fake_execute_values(captured)):
             stats = self._process_folder(db, recs)
 
         # Mixed-shard slicing would issue 256 lookups and scoring calls for
@@ -230,44 +255,30 @@ class FolderBatchingRoundTripTest(unittest.TestCase):
         self.assertCountEqual(scored_urls, [rec["url"] for rec in recs])
         self.assertEqual(stats["counters"]["new_links"], len(recs))
 
-    def test_preserves_discovery_before_results_and_order_within_shards(self):
+    def test_content_can_finish_before_discovery_without_reordering_results(self):
         db = MagicMock()
-        db.aggregate_links.side_effect = IngestDB.aggregate_links
         batches = []
-
-        def process_batch(batch):
-            batches.append(batch)
-            return [True if rec["status"] == "new" else None for rec in batch]
-
-        db.process_batch.side_effect = process_batch
-        shared = "https://a.example/shared"
-        links = [
-            {**_link(shared), "shard_id": 1},
-            {**_link("https://a.example/other"), "shard_id": 2},
-            {**_link(shared), "shard_id": 1},
-            {**_link("https://a.example/extra-1"), "shard_id": 1},
-            {**_link("https://a.example/extra-2"), "shard_id": 1},
-        ]
-        results = [
-            {**_result(shared), "sequence": 0},
-            {**_result("https://a.example/other"), "shard_id": 2, "sequence": 1},
-            {**_result(shared, status="fail"), "sequence": 2},
-            {**_result(shared), "sequence": 3},
-        ]
-        stats = self._process_folder(db, [*results, *links], batch_size=2)
-
-        self.assertTrue(all(0 < len(batch) <= 2 for batch in batches))
-        self.assertTrue(all(len({rec["shard_id"] for rec in batch}) == 1 for batch in batches))
-        flattened = [rec for batch in batches for rec in batch]
-        self.assertTrue(all(rec["status"] == "new" for rec in flattened[:4]))
-        self.assertTrue(all(rec["status"] != "new" for rec in flattened[4:]))
-        self.assertEqual(flattened[0]["inlink_count_approx"], 2)
-        for sid in (1, 2):
-            self.assertEqual(
-                [rec["sequence"] for rec in flattened[4:] if rec["shard_id"] == sid],
-                [rec["sequence"] for rec in results if rec["shard_id"] == sid],
-            )
-        self.assertEqual(stats["counters"]["new_links"], 4)
+        db.process_batch.side_effect = lambda rows: batches.append(rows) or []
+        shared = 'https://a.example/shared'
+        links = [_link(shared), _link(shared), _link('https://a.example/other')]
+        results = [{**_result(shared, status=status), 'title': str(i)}
+                   for i, status in enumerate(['ok', 'fail', 'ok'])]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_records(root/'input', [*results, *links])
+            content_checkpoint = Checkpoint(root/'content.json', root/'legacy.json', root/'discovery.json')
+            discovery_checkpoint = Checkpoint(root/'discovery.json', root/'legacy.json', root/'content.json')
+            content = ContentIngestor(ShardWriter(db, 0, 16, root/'locks', False), MagicMock(),
+                                     content_checkpoint, batch_size=2)
+            content.process_folder(root/'input', '20261128', '0000')
+            self.assertEqual([r['title'] for b in batches for r in b], ['0', '1', '2'])
+            self.assertIsNone(discovery_checkpoint.progress.state['date'])
+            discovery = DiscoveryIngestor(ShardWriter(db, 0, 16, root/'locks', True), MagicMock(),
+                                         discovery_checkpoint)
+            discovery.process_folder(root/'input', '20261128', '0000')
+            discovery.close()
+        self.assertEqual([len(b) for b in batches], [2, 1, 2])
+        self.assertEqual(next(r for r in batches[-1] if r['url'] == shared)['inlink_count_approx'], 2)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,12 @@
 # 03. Data Flow and IPC Contracts
 
+
+The split ingestion workers retain these IPC paths. Discovery aggregates URL
+metadata independently; content commits parsed results without waiting for a
+discovery folder pass. Cleanup waits for both checkpoints and the extractor.
+See [split ingestion and rollout](18-split-ingestion.md) for limits, recovery,
+and migration requirements.
+
 ## 3.1 End-to-End Flow
 
 1. `offerer` reads eligible URLs from sharded DB tables and writes queue batch JSON files.
@@ -120,7 +127,7 @@ The single canonical builder for this record lives at
 `router` (`discovery_source_type = 1`) and the `sitemap_patroller`
 (`discovery_source_type = 2`) call it. Adding a writer to this IPC dir
 in the future SHOULD reuse the builder rather than hand-roll the dict,
-so the schema stays in sync with the ingestor's `_bulk_links` reader.
+so the schema stays in sync with the ingestor's `DiscoveryDatabase.write_shard()` reader.
 `URL → (shard_id, ingestor_id)` routing is shared the same way through
 `libs/db/sharding/router.py:ShardRouter`.
 
