@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import time
 
@@ -21,7 +22,10 @@ class GoldenDiscoveryRankerV1Strategy(SelectionStrategy):
     metadata in the scheduling path.
     """
 
-    def __init__(self, Session: sessionmaker):
+    def __init__(self, Session: sessionmaker, *, demand_query_workers: int = 1):
+        if demand_query_workers < 1:
+            raise ValueError("job_demand_query_workers must be positive")
+        self.demand_query_workers = demand_query_workers
         self.Session = Session
 
     def _table(self, shard_id: int) -> str:
@@ -283,7 +287,17 @@ class GoldenDiscoveryRankerV1Strategy(SelectionStrategy):
             by_shard[row.shard_id].append(row.domain_id)
 
         inventory = {}
-        if by_shard:
+        workers = min(self.demand_query_workers, len(by_shard))
+        if workers > 1:
+            def read_shard(item):
+                shard_id, ids = item
+                with self.Session() as sess:
+                    return self._demand_for_shard(sess, shard_id, ids, domain_limits)
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for matches in pool.map(read_shard, by_shard.items()):
+                    inventory.update((row.domain_id, row) for row in matches)
+        elif by_shard:
             with self.Session() as sess:
                 for shard_id, ids in by_shard.items():
                     matches = self._demand_for_shard(sess, shard_id, ids, domain_limits)
