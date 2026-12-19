@@ -220,6 +220,10 @@ class GoldenDiscoveryRankerV1Strategy(SelectionStrategy):
             SELECT url
             FROM {table}
             WHERE should_crawl = TRUE AND domain_id = :domain_id
+              AND NOT EXISTS (
+                  SELECT 1 FROM domain_state d
+                  WHERE d.domain_id = :domain_id AND d.crawl_paused_until > NOW()
+              )
             ORDER BY
                 CASE WHEN url_score_updated_at IS NULL THEN 1 ELSE 0 END,
                 url_score DESC NULLS LAST,
@@ -261,3 +265,47 @@ class GoldenDiscoveryRankerV1Strategy(SelectionStrategy):
             sess.commit()
 
         return [r.url for r in rows]
+
+    def demand_candidates(self, domain_limits: dict[int, int], shard_start: int, shard_end: int):
+        """Measure only the eligible frontier usable in this bounded offer."""
+        if not domain_limits:
+            return []
+        with self.Session() as sess:
+            rows = sess.execute(text("""
+                SELECT domain_id, shard_id, domain_score FROM domain_state
+                WHERE domain_id = ANY(:domain_ids)
+                  AND shard_id BETWEEN :start AND :end
+                  AND (crawl_paused_until IS NULL OR crawl_paused_until <= NOW())
+                ORDER BY domain_score DESC, domain_id
+            """), {"domain_ids": sorted(domain_limits), "start": shard_start, "end": shard_end}).fetchall()
+        by_shard = defaultdict(list)
+        for row in rows:
+            by_shard[row.shard_id].append(row.domain_id)
+
+        inventory = {}
+        if by_shard:
+            with self.Session() as sess:
+                for shard_id, ids in by_shard.items():
+                    matches = self._demand_for_shard(sess, shard_id, ids, domain_limits)
+                    inventory.update((row.domain_id, row) for row in matches)
+
+        return [CandidateDomain(r.domain_id, r.shard_id, float(r.domain_score or 0),
+                                int(inventory[r.domain_id].available_urls))
+                for r in rows if r.domain_id in inventory]
+
+    def _demand_for_shard(self, sess, shard_id, ids, domain_limits):
+        table = self._table(shard_id)
+        return sess.execute(text(f"""
+            SELECT requested.domain_id, frontier.available_urls
+            FROM unnest(CAST(:domain_ids AS bigint[]), CAST(:url_caps AS integer[]))
+                AS requested(domain_id, url_cap)
+            CROSS JOIN LATERAL (
+                SELECT count(*) AS available_urls
+                FROM (
+                    SELECT 1 FROM {table} u
+                    WHERE u.domain_id = requested.domain_id AND u.should_crawl = TRUE
+                    LIMIT requested.url_cap
+                ) eligible
+            ) frontier
+            WHERE frontier.available_urls > 0
+        """), {"domain_ids": ids, "url_caps": [domain_limits[key] for key in ids]}).fetchall()

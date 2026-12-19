@@ -8,6 +8,7 @@ class CandidateDomain(NamedTuple):
     domain_id: int
     shard_id: int
     domain_score: float
+    available_urls: int | None = None
 
 
 class SelectionStrategy(ABC):
