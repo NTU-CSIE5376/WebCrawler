@@ -85,8 +85,8 @@ services:
     logging: *loki-logging
 
   api:
-    mem_limit: ${API_MEMORY_LIMIT:-8g}
-    memswap_limit: ${API_MEMORY_LIMIT:-8g}
+    mem_limit: ${API_MEMORY_LIMIT:-12g}
+    memswap_limit: ${API_MEMORY_LIMIT:-12g}
     build:
       context: .
       dockerfile: containers/api/Dockerfile
