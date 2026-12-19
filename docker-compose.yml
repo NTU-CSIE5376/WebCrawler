@@ -99,6 +99,7 @@ services:
       - "${API_BIND_ADDRESS:-127.0.0.1}:${API_PORT:-4000}:8080"
     volumes:
       - ./:/app:ro
+      - /data/ipc/domain-ranking:/data/ipc/domain-ranking:ro
       - ${MANUAL_BULK_CRAWL_DATA_DIR:-/data/manual_bulk_crawls}:/data/manual_bulk_crawls
     logging:
       driver: json-file

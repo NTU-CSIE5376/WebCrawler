@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Strict
 from sqlalchemy.exc import SQLAlchemyError, TimeoutError as PoolTimeoutError
 from starlette.exceptions import HTTPException
 
+from libs.ipc.domain_ranking import PERIOD, RESERVATIONS, read_ranking
 from libs.obslog import configure
 from libs.urls import MAX_URL_LEN
 from libs.ipc.manual_bulk_crawl import (
@@ -110,6 +111,28 @@ def create_app(config_path: str | None = None, *, service=None) -> FastAPI:
         except Exception:
             logger.exception("submission.failed")
             return JSONResponse({"error": "Submission failed; no URLs accepted"}, status_code=500)
+
+    @app.get("/v1/domain-ranking")
+    def domain_ranking(limit: int = Query(default=100, ge=1, le=100)):
+        """Return the shared stored URL ranking. Times are UTC epoch seconds."""
+        try:
+            boundary, rows = read_ranking()
+        except (OSError, TypeError, ValueError, KeyError, IndexError):
+            return JSONResponse({"error": "Domain ranking unavailable"}, status_code=503)
+        return {
+            "boundary": boundary, "next_refresh": boundary + PERIOD,
+            "reservations": [
+                {"first_rank": first, "last_rank": last, "percent": percent}
+                for first, last, percent in RESERVATIONS
+            ],
+            "shared_percent": 100 - sum(r[2] for r in RESERVATIONS),
+            "domains": [
+                {"rank": rank, "domain": name, "domain_id": domain_id,
+                 "domain_score": score, "url_count": url_count,
+                 "group": "T20" if rank <= 20 else "T21-T100"}
+                for rank, (name, score, url_count, domain_id) in enumerate(rows[:limit], 1)
+            ],
+        }
 
     @app.get("/v1/crawlers/{crawler_id}/performance")
     def crawler_performance(crawler_id: int):

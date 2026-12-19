@@ -593,3 +593,40 @@ def test_performance_endpoint_uses_fresh_feedback_and_rejects_stale_samples(setu
     payload['generated_at']=time.time()-60;path.write_text(json.dumps(payload))
     assert client.get('/v1/crawlers/0/performance').json()['domains']=={}
     assert not client.get('/v1/crawlers/1/performance').json()['available']
+
+
+def test_shared_domain_ranking(setup_api, monkeypatch):
+    from libs.ipc import domain_ranking
+    import time
+    client, _, _, root = setup_api
+    path = root / "current.json"
+    monkeypatch.setattr(domain_ranking, "SNAPSHOT", path)
+    assert client.get("/v1/domain-ranking").status_code == 503
+    rows = [[f"{i}.test", .95, 100-i, i] for i in range(100)]
+    path.write_text(json.dumps({"basis": "url_count", "boundary": int(time.time()), "ranking": rows}))
+    result = client.get("/v1/domain-ranking").json()
+    assert len(result["domains"]) == 100
+    assert [x["percent"] for x in result["reservations"]] == [20, 30]
+    assert result["shared_percent"] == 50
+    assert client.get("/v1/domain-ranking?limit=20").json()["domains"] == result["domains"][:20]
+    assert result["domains"][19]["group"] == "T20"
+    assert result["domains"][20]["group"] == "T21-T100"
+    path.write_text(json.dumps({"boundary": 1, "ranking": rows}))
+    assert client.get("/v1/domain-ranking").status_code == 503
+
+
+def test_domain_ranking_excludes_blocked_sites_in_existing_snapshot(setup_api, monkeypatch):
+    from libs.ipc import domain_ranking
+    import time
+    client, _, _, root = setup_api
+    path = root / "current.json"
+    policy = root / "site_policies.yml"
+    policy.write_text("domains:\n  BLOCKED.com:\n    allow: false\nhosts:\n  www.ok.com:\n    allow: false\n")
+    monkeypatch.setattr(domain_ranking, "SNAPSHOT", path)
+    monkeypatch.setattr(domain_ranking, "SITE_POLICIES", policy)
+    names = ["blocked.com", "ok.com"] + [f"d{i}.com" for i in range(98)]
+    rows = [[name, .95, 100-i, i] for i, name in enumerate(names)]
+    path.write_text(json.dumps({"basis": "url_count", "boundary": int(time.time()), "ranking": rows}))
+    result = client.get("/v1/domain-ranking?limit=20").json()["domains"]
+    assert len(result) == 20 and result[0]["domain"] == "ok.com"
+    assert all(row["domain"] != "blocked.com" for row in result)
