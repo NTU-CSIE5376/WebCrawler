@@ -5,12 +5,14 @@ LinkExtractor cannot resolve raised ValueError inside parse(). The domain was
 never released, so _domain_pending kept it forever and its later queue files
 were never loaded.
 """
+import asyncio
 import json
 import sys
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+import tldextract
 from scrapy.http import HtmlResponse, Request, TextResponse
 from scrapy.linkextractors import LinkExtractor
 from scrapy.utils.test import get_crawler
@@ -44,10 +46,12 @@ def page(extra="", url=WIKI, domain_id=1944, content_type="text/html; charset=ut
 
 @pytest.fixture
 def spider(tmp_path, monkeypatch):
+    monkeypatch.setattr(tldextract, "extract", tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None))
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
     queue_dir = tmp_path / "url_queue" / "crawler_00"
     queue_dir.mkdir(parents=True)
     crawler = get_crawler(HtmlSpider, {
+        "PARSER_PROCESSES": 0,
         "URL_QUEUE_TEMPLATE": str(tmp_path / "url_queue" / "crawler_{id:02d}"),
         "MANUAL_BULK_CRAWL_QUEUE_DIR": str(tmp_path / "manual"),
     })
@@ -99,7 +103,7 @@ def test_bad_href_keeps_the_page_and_releases_the_domain(spider):
     assert spider._domain_pending == {1944: 1}
     enqueue(1944, ["https://zh.wikipedia.org/zh-hk/Next"])
 
-    (item,) = list(spider.parse(page(f'<a href="{BAD_HREF}">bad</a>')))
+    (item,) = asyncio.run(spider.parse(page(f'<a href="{BAD_HREF}">bad</a>')))
 
     assert item["fail_reason"] is None
     assert item["title"] == "ZEROBASEONE"
@@ -119,10 +123,9 @@ def test_any_parse_exception_yields_a_failure_item_and_releases(spider):
     spider._domain_pending = {1944: 1}
     spider._pending_requests = 1
     enqueue(1944, ["https://zh.wikipedia.org/zh-hk/Next"])
-    spider.link_extractor = Mock()
-    spider.link_extractor.extract_links.side_effect = RuntimeError("boom")
+    spider.html_parser_pool.parse = AsyncMock(side_effect=RuntimeError("boom"))
 
-    (item,) = list(spider.parse(page()))
+    (item,) = asyncio.run(spider.parse(page()))
 
     assert item["fail_reason"] == "ParseError RuntimeError"
     assert item["url"] == WIKI
@@ -138,15 +141,14 @@ def test_each_response_releases_exactly_once(spider, response_kind):
     spider._domain_pending = {1944: 3}
     spider._pending_requests = 3
     if response_kind == "error":
-        spider.link_extractor = Mock()
-        spider.link_extractor.extract_links.side_effect = ValueError("Invalid IPv6 URL")
+        spider.html_parser_pool.parse = AsyncMock(side_effect=ValueError("Invalid IPv6 URL"))
     content_type = "application/pdf" if response_kind == "non_html" else "text/html; charset=utf-8"
     response = page(content_type=content_type)
     if response_kind == "non_html":
         response = TextResponse(WIKI, body=b"%PDF", headers={"Content-Type": content_type},
                                 request=response.request)
 
-    items = list(spider.parse(response))
+    items = asyncio.run(spider.parse(response))
 
     assert len(items) == 1
     assert spider._domain_pending == {1944: 2}
