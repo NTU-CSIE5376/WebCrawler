@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import errno
 import asyncio
+import os
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 from unittest.mock import Mock
@@ -58,6 +60,37 @@ def test_default_app_uses_read_only_routing(setup_api, monkeypatch):
     monkeypatch.setattr(app_module, "ManualBulkCrawlRouter", lambda *args: lambda urls: [0] * len(urls))
     with TestClient(create_app(str(root / "config.yml"))) as client:
         assert client.post("/v1/manual-bulk-crawls", json={"urls": ["https://example.com"]}).status_code == 200
+
+
+def test_url_validation_defaults_on_and_can_be_disabled_per_request(setup_api):
+    client, _, _, root = setup_api
+    urls = ["https://example.com/a#one", "https://example.com/a#two", "not a URL"]
+    assert client.post("/v1/manual-bulk-crawls", json={"urls": urls}).status_code == 400
+    assert not list((root / "pending").glob("*.json"))
+    response = client.post("/v1/manual-bulk-crawls", json={"urls": urls, "validate_urls": False})
+    assert response.status_code == 200
+    manifest = json.loads((root / "pending" / (response.json()["job_id"] + ".json")).read_text())
+    assert manifest["urls"] == urls
+    # The opt-out applies to this submission only.
+    assert client.post("/v1/manual-bulk-crawls", json={"urls": ["not a URL"]}).status_code == 400
+
+
+@pytest.mark.parametrize("flag", [None, 0, 1, "false", "true"])
+def test_url_validation_flag_requires_boolean(setup_api, flag):
+    client, _, _, root = setup_api
+    assert client.post("/v1/manual-bulk-crawls", json={
+        "urls": ["https://example.com"], "validate_urls": flag,
+    }).status_code == 400
+    assert not list((root / "pending").glob("*.json"))
+
+
+@pytest.mark.parametrize("urls", [[], [""], [42], ["x" * 2501], ["a", "b", "c", "d"]])
+def test_validation_opt_out_retains_request_bounds(setup_api, urls):
+    client, _, _, root = setup_api
+    assert client.post("/v1/manual-bulk-crawls", json={
+        "urls": urls, "validate_urls": False,
+    }).status_code == 400
+    assert not list((root / "pending").glob("*.json"))
 
 
 def test_job_status_tracks_pending_running_and_completed_results(setup_api):
@@ -476,3 +509,124 @@ def test_api_does_not_publish_crawler_dispatch_policy(setup_api, monkeypatch):
     assert response.status_code == 200
     payload = json.loads((root / "pending" / f'{response.json()["job_id"]}.json').read_text())
     assert "scheduling_policy" not in payload
+
+
+@pytest.mark.parametrize("mode,version", [("fetch", 1), ("ingest", 2)])
+def test_processing_mode_is_published_and_reported(setup_api, mode, version):
+    client, svc, _, _ = setup_api
+    result = client.post("/v1/manual-bulk-crawls", json={
+        "urls": ["https://example.com/a", "https://example.com/a#duplicate"],
+        "processing_mode": mode,
+    })
+    assert result.status_code == 200
+    job_id = result.json()["job_id"]
+    payload = json.loads((svc.pending_dir / f"{job_id}.json").read_text())
+    assert payload["processing_mode"] == mode and payload["version"] == version
+    assert payload["urls"] == ["https://example.com/a"]
+    assert client.get(f"/v1/manual-bulk-crawls/{job_id}").json()["processing_mode"] == mode
+
+
+@pytest.mark.parametrize("mode", [None, True, "crawl", "download_only", "unknown", 1])
+def test_invalid_processing_mode_is_rejected_before_publication(setup_api, mode):
+    client, svc, *_ = setup_api
+    result = client.post("/v1/manual-bulk-crawls", json={
+        "urls": ["https://example.com"], "processing_mode": mode,
+    })
+    assert result.status_code == 400
+    assert not list(svc.pending_dir.glob("*.json"))
+
+
+def test_crawler_listing_skips_manifest_directory(setup_api, monkeypatch):
+    _, svc, *_ = setup_api
+    job_id = svc.submit(["https://example.org/queued"])
+    expected = svc.active_jobs()
+    assert [job["job_id"] for job in expected["jobs"]] == [job_id]
+    scandir = os.scandir
+
+    def guard(path):
+        assert Path(path) != svc.pending_dir
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", guard)
+    assert svc.active_jobs(crawler_id=0) == expected
+    assert svc.active_jobs(crawler_id=1)["jobs"] == []
+
+
+def test_active_job_listing_filters_and_paginates_without_finished_history(setup_api):
+    client, svc, *_ = setup_api
+    ids = []
+    for domain in (1, 2, 3):
+        response = client.post("/v1/manual-bulk-crawls", json={
+            "urls": [f"https://example.com/{domain}"], "processing_mode": "ingest",
+            "client_reference": f"offerer/0/domain/{domain}",
+        })
+        ids.append(response.json()["job_id"])
+    svc.submit(["https://example.org/unrelated"])
+    batch = next_batch(svc.pending_dir)
+    batch.save(0, final_url=batch.urls[0], status_code=200)
+    completed = batch.path.stem
+    observed, cursor = [], ""
+    while True:
+        page = client.get("/v1/manual-bulk-crawls", params={
+            "crawler_id": 0, "client_prefix": "offerer/0/", "limit": 1, "after": cursor,
+        }).json()
+        observed.extend(job["job_id"] for job in page["jobs"])
+        assert all("result_dir" not in job for job in page["jobs"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert set(observed) == set(ids) - {completed}
+    assert client.get("/v1/manual-bulk-crawls", params={"crawler_id": 1}).json()["jobs"] == []
+
+
+
+
+def test_performance_endpoint_uses_fresh_feedback_and_rejects_stale_samples(setup_api):
+    import time
+    client,service,*_=setup_api
+    directory=service.pending_dir/'feedback';directory.mkdir(parents=True)
+    path=directory/'crawler_00.json'
+    payload=dict(version=1,generated_at=time.time(),domains={'1944':dict(samples=4,service_latency_sec=2,observed_parallelism=6)})
+    path.write_text(json.dumps(payload))
+    result=client.get('/v1/crawlers/0/performance').json()
+    assert result['available'] and result['domains']['1944']['service_latency_sec']==2
+    payload['generated_at']=time.time()-60;path.write_text(json.dumps(payload))
+    assert client.get('/v1/crawlers/0/performance').json()['domains']=={}
+    assert not client.get('/v1/crawlers/1/performance').json()['available']
+
+
+def test_shared_domain_ranking(setup_api, monkeypatch):
+    from libs.ipc import domain_ranking
+    import time
+    client, _, _, root = setup_api
+    path = root / "current.json"
+    monkeypatch.setattr(domain_ranking, "SNAPSHOT", path)
+    assert client.get("/v1/domain-ranking").status_code == 503
+    rows = [[f"{i}.test", .95, 100-i, i] for i in range(100)]
+    path.write_text(json.dumps({"basis": "url_count", "boundary": int(time.time()), "ranking": rows}))
+    result = client.get("/v1/domain-ranking").json()
+    assert len(result["domains"]) == 100
+    assert [x["percent"] for x in result["reservations"]] == [20, 30]
+    assert result["shared_percent"] == 50
+    assert client.get("/v1/domain-ranking?limit=20").json()["domains"] == result["domains"][:20]
+    assert result["domains"][19]["group"] == "T20"
+    assert result["domains"][20]["group"] == "T21-T100"
+    path.write_text(json.dumps({"boundary": 1, "ranking": rows}))
+    assert client.get("/v1/domain-ranking").status_code == 503
+
+
+def test_domain_ranking_excludes_blocked_sites_in_existing_snapshot(setup_api, monkeypatch):
+    from libs.ipc import domain_ranking
+    import time
+    client, _, _, root = setup_api
+    path = root / "current.json"
+    policy = root / "site_policies.yml"
+    policy.write_text("domains:\n  BLOCKED.com:\n    allow: false\nhosts:\n  www.ok.com:\n    allow: false\n")
+    monkeypatch.setattr(domain_ranking, "SNAPSHOT", path)
+    monkeypatch.setattr(domain_ranking, "SITE_POLICIES", policy)
+    names = ["blocked.com", "ok.com"] + [f"d{i}.com" for i in range(98)]
+    rows = [[name, .95, 100-i, i] for i, name in enumerate(names)]
+    path.write_text(json.dumps({"basis": "url_count", "boundary": int(time.time()), "ranking": rows}))
+    result = client.get("/v1/domain-ranking?limit=20").json()["domains"]
+    assert len(result) == 20 and result[0]["domain"] == "ok.com"
+    assert all(row["domain"] != "blocked.com" for row in result)

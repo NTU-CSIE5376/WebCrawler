@@ -50,6 +50,7 @@ DEFAULT_REQUEST_HEADERS = {
 DOWNLOADER_MIDDLEWARES = {
     "crawler.middlewares.site_dispatcher.SiteMiddlewareDispatcher": 80,
     "crawler.middlewares.retry_after.RetryAfterMiddleware": 90,
+    "crawler.middlewares.pacing.PacingMiddleware": 999,
     # Last before the downloader, first on responses/exceptions: robots fetches
     # acquire separately; retries/redirects release before reacquiring a lease.
     "crawler.middlewares.shared_concurrency.SharedConcurrencyMiddleware": 1000,
@@ -69,6 +70,17 @@ SCHEDULER_RESTORE_POLICY_META = _env_bool("CRAWLER_SCHEDULER_RESTORE_POLICY_META
 
 
 CONCURRENT_REQUESTS = int(os.getenv("CRAWLER_CONCURRENT_REQUESTS", "256"))
+# Zero leaves Scrapy's normal downloader in place.
+MAX_REQUEST_STARTS_PER_SECOND = float(os.getenv("CRAWLER_MAX_REQUEST_STARTS_PER_SECOND", "65"))
+# Per crawler worker. Submit at most twice this many HTML responses at once;
+# Scrapy's scraper size limit also bounds responses waiting for a parser slot.
+# Zero retains inline parsing for comparison or rollback.
+PARSER_PROCESSES = int(os.getenv("CRAWLER_PARSER_PROCESSES", "4"))
+# Zero keeps inline output; one spawned writer preserves JSONL append order.
+JSON_WRITER_PROCESSES = int(os.getenv("CRAWLER_JSON_WRITER_PROCESSES", "0"))
+JSON_WRITER_BATCH_SIZE = int(os.getenv("CRAWLER_JSON_WRITER_BATCH_SIZE", "8"))
+JSON_WRITER_BATCH_BYTES = int(os.getenv("CRAWLER_JSON_WRITER_BATCH_BYTES", str(4 * 1024**2)))
+JSON_WRITER_FLUSH_INTERVAL_MS = float(os.getenv("CRAWLER_JSON_WRITER_FLUSH_INTERVAL_MS", "50"))
 SCRAPER_SLOT_MAX_ACTIVE_SIZE = int(
     os.getenv("CRAWLER_SCRAPER_SLOT_MAX_ACTIVE_SIZE", "100000000")
 )
@@ -112,7 +124,11 @@ COOKIES_ENABLED = False
 #HTTPCACHE_POLICY = "scrapy.extensions.httpcache.RFC2616Policy"
 
 # Memory & stats logging
+# Leave Python's automatic GC thresholds untouched unless explicitly tuned.
+GC_THRESHOLD0 = os.getenv("CRAWLER_GC_THRESHOLD0")
+
 EXTENSIONS = {
+    "crawler.worker_lifecycle.CrawlerGC": 10,
     "scrapy.extensions.throttle.AutoThrottle": None,
     "crawler.autothrottle.SiteAutoThrottle": 500,
     "scrapy.extensions.logstats.LogStats": 500,
@@ -123,14 +139,17 @@ ITEM_PIPELINES = {
     "crawler.pipelines.JsonPipeline": 500,
 }
 
+IPC_JOB_INGEST_ENABLED = os.getenv("IPC_JOB_INGEST_ENABLED", "false").lower() == "true"
 URL_QUEUE_TEMPLATE = "/data/ipc/url_queue/crawler_{id:02d}"
+# Overlap ingest downloads with bounded parsing, output, and job acknowledgements.
+IPC_JOB_INGEST_RELEASE_ON_DOWNLOAD = _env_bool("IPC_JOB_INGEST_RELEASE_ON_DOWNLOAD", False)
 RESULT_DIR_TEMPLATE = "/data/ipc/crawl_result/crawler_{id:02d}"
 # Transport location and resource limits belong to the crawler. Per-job output
 # destinations arrive in the queue payload, without reading API configuration.
 MANUAL_BULK_CRAWL_QUEUE_DIR = os.getenv(
     "CRAWLER_MANUAL_BULK_CRAWL_QUEUE_DIR", "/data/manual_bulk_crawls/pending",
 )
-MANUAL_BULK_CRAWL_MAX_ACTIVE_JOBS = int(os.getenv("CRAWLER_MANUAL_BULK_CRAWL_MAX_ACTIVE_JOBS", "64"))
+MANUAL_BULK_CRAWL_MAX_ACTIVE_JOBS = int(os.getenv("CRAWLER_MANUAL_BULK_CRAWL_MAX_ACTIVE_JOBS", "12000"))
 # Outstanding manual requests per host: latency / delay rounded up, plus this headroom.
 MANUAL_BULK_CRAWL_HOST_HEADROOM = int(os.getenv("CRAWLER_MANUAL_BULK_CRAWL_HOST_HEADROOM", "1"))
 INTERVAL_MINUTES = 10
