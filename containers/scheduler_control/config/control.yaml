@@ -16,7 +16,20 @@ offerer:
   scan_interval_sec: 60
   max_domain_files: 200
   low_watermark_domains: 120
-  per_domain_url_cap: 100
+  per_domain_url_cap: 100  # Legacy file feed only.
+
+  # API jobs are the crawler input. Drain legacy work before deploying this layer.
+  job_api_url: "http://api:8080"
+  job_api_max_urls: 10000  # Match the API's manual_bulk_crawl.max_urls.
+  max_outstanding_job_urls: 100000
+  job_allocation_method: mip
+  job_planning_horizon_sec: 60  # A soft target, not a measured-capacity ceiling.
+  job_probe_urls: 8
+  job_overload_penalty: 0.2
+  job_mip_time_limit_sec: 1
+
+  # Maximum new URLs per API planning cycle, across all domains.
+  job_url_budget: 50000
 
 
 postgres:
