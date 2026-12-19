@@ -44,10 +44,16 @@ def read_jsonl(path: Path) -> Iterator[Any]:
     must also consume incrementally; collecting this iterator into a list
     still retains the entire file. Parse and I/O errors occur on iteration.
     """
+    for record, _ in read_jsonl_with_size(path):
+        yield record
+
+
+def read_jsonl_with_size(path: Path) -> Iterator[tuple[Any, int]]:
+    """Expose input size for bounded batches without re-serializing records."""
     with open(path, "rb") as f:
         for raw in f:
             raw = raw.strip()
             if not raw:
                 continue
-            yield json.loads(raw.decode("utf-8"))
+            yield json.loads(raw.decode("utf-8")), len(raw)
 

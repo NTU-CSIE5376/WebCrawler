@@ -26,6 +26,8 @@ def run(root):
         progress_template=str(root / "progress_{id:02d}.json"),
         crawler_dir_template=str(root / "crawler_{id:02d}"),
         interval_minutes=10,
+        scan_sleep_minutes=2,
+        folder_close_grace_minutes=None,
     )
     router_main.configure_logging = lambda **kwargs: None
     router_main.load_router_config = lambda *args: cfg
