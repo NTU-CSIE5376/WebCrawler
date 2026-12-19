@@ -147,11 +147,11 @@ def test_empty_queue_is_not_rescanned_by_each_outstanding_response(queue, monkey
             complete(consumer, request)
         assert scan.call_count == 1
         complete(consumer, requests[-1])
-        # Finishing a job frees capacity and permits one new scan.
-        assert scan.call_count == 2
+        # Below the job cap, finishing a request waits for the next poll.
+        assert scan.call_count == 1
         assert not consumer.inflight
         consumer.poll()
-        assert scan.call_count == 3
+        assert scan.call_count == 2
     finally:
         consumer.close()
 
@@ -179,7 +179,7 @@ def test_manifest_publication_wakes_only_its_assigned_consumer(queue, monkeypatc
         consumer.next_job_scan = float("inf")
         callback(None, FilePath(str(accepted)), moved_to)
         consumer.job_arrival.schedule.assert_called_once_with()
-        consumer._refill_on_job_arrival()
+        consumer._admit_published_jobs()
         assert [request.meta["manual_bulk_crawl_job_id"] for request in requests] == ["a" * 32]
     finally:
         consumer.close()
@@ -1337,6 +1337,7 @@ def test_feedback_splits_site_and_shared_blocking_by_domain(queue):
             "downloader_blocked_urls": 0,
             "processing_blocked_urls": 3,
             "awaiting_output_urls": 0,
+            "active_downloads": 0,
             "downloader_saturated": True,
             "processing_saturated": True,
         }
