@@ -1,9 +1,11 @@
 router:
+  scan_sleep_minutes: 2
   progress_template: "/data/ipc/progress/router/{id:02d}.json"
   crawler_dir_template: "/data/ipc/crawl_result/crawler_{id:02d}"
   ingestor_dir_template: "/data/ipc/crawl_result/ingestor_{id:02d}"
   stats_dir: "/data/ipc/stats"
   interval_minutes: 10
+  folder_close_grace_minutes: 5
   # Batch whole pages by outlink count. Linkless pages count as one.
   batch_outlinks: 32768
   # Immutable typed discovery/content Parquet output.
@@ -58,6 +60,7 @@ discovery_ingestor:
   result_dir_template: "/data/ipc/crawl_result/ingestor_{id:02d}"
   stats_dir: "/data/ipc/stats"
   interval_minutes: 10
+  folder_close_grace_minutes: 5
 
 content_ingestor:
   max_buffer_mib: 64
@@ -67,6 +70,7 @@ content_ingestor:
   result_dir_template: "/data/ipc/crawl_result/ingestor_{id:02d}"
   stats_dir: "/data/ipc/stats"
   interval_minutes: 10
+  folder_close_grace_minutes: 5
 
 # Discovery policy audit output; audit_batch_size: 1 restores per-entry writes.
 trap_filter:

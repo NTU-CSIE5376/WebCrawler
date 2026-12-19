@@ -151,6 +151,7 @@ class RouterConfig:
     split_subdomains: Set[str]
 
     postgres_dsn: str
+    folder_close_grace_minutes: int | None = None
     output_batch_records: int = 16384
     output_max_buffer_mib: int = 64
     output_flush_seconds: float = 1.0
@@ -423,6 +424,10 @@ def load_router_config(path: str, router_id: int) -> RouterConfig:
     raw = load_yaml(path)
     r = require(raw, "router")
     pg = require(raw, "postgres")
+    interval_minutes = int(r.get("interval_minutes", 30))
+    scan_sleep_minutes = int(r.get("scan_sleep_minutes", interval_minutes))
+    if scan_sleep_minutes <= 0:
+        raise ValueError("router.scan_sleep_minutes must be positive")
 
     dsn = str(require(pg, "dsn"))
     with psycopg2.connect(dsn.replace("postgresql+psycopg2://", "postgresql://", 1)) as conn:
@@ -434,8 +439,9 @@ def load_router_config(path: str, router_id: int) -> RouterConfig:
         ingestor_dir_template=str(require(r, "ingestor_dir_template")),
         progress_template=str(require(r, "progress_template")),
         stats_dir=str(require(r, "stats_dir")),
-        interval_minutes=int(r.get("interval_minutes", 30)),
-        scan_sleep_minutes=int(r.get("scan_sleep_minutes", 5)),
+        interval_minutes=interval_minutes,
+        folder_close_grace_minutes=r.get("folder_close_grace_minutes"),
+        scan_sleep_minutes=scan_sleep_minutes,
         num_shards=int(require(r, "num_shards")),
         shards_per_ingestor=int(require(r, "shards_per_ingestor")),
         domain_overrides=overrides,

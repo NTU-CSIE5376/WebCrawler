@@ -146,7 +146,8 @@ def run(kind, service_factory, database_factory):
                                 fmt(require(ingestion, "legacy_progress_template")),
                                 fmt(require(raw[peer_kind], "progress_template")))
         reader = FolderReader(fmt(require(settings, "result_dir_template")), checkpoint.progress,
-                              int(settings.get("interval_minutes", 10)))
+                              int(settings.get("interval_minutes", 10)),
+                              close_grace_minutes=settings.get("folder_close_grace_minutes"))
         is_discovery = kind == "discovery_ingestor"
         if is_discovery:
             from ..discovery_ingestor.dedicated import run_dedicated, workspace_for

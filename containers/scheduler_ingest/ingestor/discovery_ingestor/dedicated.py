@@ -142,7 +142,8 @@ def run_dedicated(raw, owner, shards_per_owner, shards, lock_dir, checkpoint, re
     scanned = Progress(str(workspace / "input-cursor.json"))
     high_water = max([_mark(checkpoint.progress), *((p.parent.name, p.name) for p in staged)])
     scanned.state = dict(zip(("date", "time"), high_water))
-    source = FolderReader(str(reader.base), scanned, reader.interval_minutes)
+    source = FolderReader(str(reader.base), scanned, reader.interval_minutes,
+                          close_grace_minutes=reader.close_grace_minutes)
     # Fork before any Arrow work or database connections, sharing the read-only ranker.
     context = multiprocessing.get_context("fork")
     finished, cancelled = context.Event(), context.Event()
