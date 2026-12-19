@@ -50,6 +50,7 @@ DEFAULT_REQUEST_HEADERS = {
 DOWNLOADER_MIDDLEWARES = {
     "crawler.middlewares.site_dispatcher.SiteMiddlewareDispatcher": 80,
     "crawler.middlewares.retry_after.RetryAfterMiddleware": 90,
+    "crawler.middlewares.pacing.PacingMiddleware": 999,
     # Last before the downloader, first on responses/exceptions: robots fetches
     # acquire separately; retries/redirects release before reacquiring a lease.
     "crawler.middlewares.shared_concurrency.SharedConcurrencyMiddleware": 1000,
@@ -69,6 +70,8 @@ SCHEDULER_RESTORE_POLICY_META = _env_bool("CRAWLER_SCHEDULER_RESTORE_POLICY_META
 
 
 CONCURRENT_REQUESTS = int(os.getenv("CRAWLER_CONCURRENT_REQUESTS", "256"))
+# Zero leaves Scrapy's normal downloader in place.
+MAX_REQUEST_STARTS_PER_SECOND = float(os.getenv("CRAWLER_MAX_REQUEST_STARTS_PER_SECOND", "65"))
 # Per crawler worker. Submit at most twice this many HTML responses at once;
 # Scrapy's scraper size limit also bounds responses waiting for a parser slot.
 # Zero retains inline parsing for comparison or rollback.
@@ -121,8 +124,11 @@ COOKIES_ENABLED = False
 #HTTPCACHE_POLICY = "scrapy.extensions.httpcache.RFC2616Policy"
 
 # Memory & stats logging
+# Leave Python's automatic GC thresholds untouched unless explicitly tuned.
+GC_THRESHOLD0 = os.getenv("CRAWLER_GC_THRESHOLD0")
 
 EXTENSIONS = {
+    "crawler.worker_lifecycle.CrawlerGC": 10,
     "scrapy.extensions.throttle.AutoThrottle": None,
     "crawler.autothrottle.SiteAutoThrottle": 500,
     "scrapy.extensions.logstats.LogStats": 500,
