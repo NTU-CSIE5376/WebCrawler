@@ -10,3 +10,4 @@ lightgbm==4.6.0
 pytest==8.4.2
 tldextract==5.1.1
 tenacity==9.2.1
+idna>=3.6
