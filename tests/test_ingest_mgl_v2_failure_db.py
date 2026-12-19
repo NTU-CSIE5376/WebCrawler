@@ -20,8 +20,8 @@ from psycopg2 import sql
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from containers.scheduler_ingest.ingestor import db_ops as ingest_db_ops
-from containers.scheduler_ingest.ingestor.db_ops import IngestDB
+from containers.scheduler_ingest.ingestor.libs import db_ops as ingest_db_ops
+from containers.scheduler_ingest.ingestor.libs.db_ops import IngestDB
 
 SHARD = 9
 P = "https://fail-test.invalid/"
