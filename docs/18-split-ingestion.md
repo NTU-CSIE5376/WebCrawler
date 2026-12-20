@@ -66,15 +66,20 @@ inline scoring, and commit. It omits SQL values.
 ## Checkpoints and failure behavior
 
 Discovery's scan cursor can run ahead of its durable checkpoint. It advances
-the checkpoint only when every buffered discovery has committed. Content has
+the checkpoint once each buffered batch has committed or been explicitly skipped. Content has
 its own checkpoint, so a discovery tail does not block parsed-result progress.
 Confirmed serialization failures (`40001`) and deadlocks (`40P01`) retry the
 whole transaction up to three attempts, with exponential random backoff and a
 fresh session after rollback. This also covers explicit server aborts at COMMIT.
-Connection retries remain restricted to execution before COMMIT; an uncertain
-commit acknowledgment is never replayed automatically. If retries exhaust,
-the failed batch aborts the worker without silently advancing past it. Source
-folders remain durable until all consumers finish; cleanup now waits for both
+If the final attempt also returns a confirmed abort, both workers log
+`ingest.batch_error` with `skipped=true`, increment `error_count` and
+`ingest_error` by the number of database rows, and continue. For discovery,
+this counts distinct URLs after aggregation. Skipped writes are lost once
+the checkpoint advances. Monitor these errors alongside checkpoint throughput.
+
+Other failures still stop the worker. Connection retries remain restricted to
+execution before COMMIT. An uncertain commit acknowledgment never qualifies
+for skipping or automatic retry. Cleanup waits for both
 components and the extractor. For compatibility with an existing cleanup cron,
 the old combined checkpoint advances to the slower of the new checkpoints.
 
@@ -104,7 +109,7 @@ existing shard lock continues to coordinate discovery and content.
 The discovery Arrow buffer budget counts both waiting and in-flight batches.
 Python row and database-driver working memory can add to that estimate. A
 checkpoint advances only when the folder has been scanned and all pending
-writes have succeeded. A failed batch leaves its input eligible for replay
+writes have committed or been explicitly skipped. Other failures leave input eligible for replay
 under the existing at-least-once rules.
 
 ## Dedicated discovery shards
@@ -113,7 +118,7 @@ Set `discovery_ingestor.per_shard_workers: true` to run one process and one
 database connection per discovery shard. The coordinator reads the existing
 owner-level Parquet folders once and atomically publishes shard-specific copies
 under the discovery checkpoint's adjacent `.shards/input` directory. It holds at
-most four staged folders per owner and deletes each after all shards commit.
+most four staged folders per owner and deletes each after all shards advance their checkpoints.
 Allow disk space for these copies and budget for the additional process RSS.
 
 Each process can read and aggregate while its own write is in flight. The
@@ -129,7 +134,7 @@ ordered transaction per shard and has no owner-wide write limit.
 
 To return to shared mode, stop the discovery owner gracefully and wait for
 the staged folders to drain. The owner checkpoint only advances to progress
-committed by every shard. A failed or interrupted drain leaves an active marker
+acknowledged by every shard. A failed or interrupted drain leaves an active marker
 that guards against restarting in shared mode before reconciling the shard
 checkpoints. A restart in dedicated mode retains the staged input and resumes
 from the shard checkpoints under the existing at-least-once rules.
