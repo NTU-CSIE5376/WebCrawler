@@ -40,7 +40,7 @@ def _connection_error(exc: Exception, raw_connection=None) -> bool:
     return _DIALECT.is_disconnect(original, raw_connection, None)
 
 
-def _transaction_aborted(exc: Exception) -> bool:
+def transaction_aborted(exc: Exception) -> bool:
     """Only explicit server aborts are safe to replay, including at COMMIT.
 
     Do not infer an abort from timeout messages or lost commit acknowledgments:
@@ -184,7 +184,7 @@ class IngestionDatabase(ABC, Generic[Result]):
         return self._process_batch_once(recs)
 
     @retry(
-        retry=retry_if_exception(_transaction_aborted),
+        retry=retry_if_exception(transaction_aborted),
         stop=stop_after_attempt(3),
         wait=wait_random_exponential(multiplier=0.2, max=2),
         before_sleep=before_sleep_log(LOGGER, logging.WARNING),

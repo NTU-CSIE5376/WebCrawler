@@ -69,12 +69,17 @@ class ContentIngestor:
             materialize_s = time.perf_counter()-materialize_started
             self.materialize_seconds += materialize_s
             tick = time.monotonic()
-            for result in self.db.process_batch(batch):
-                _accumulate_result(result, counters, domains)
-            LOGGER.info("content_ingest.batch_done", extra={"event": "content_ingest.batch_done",
-                        "shard_id": sid, "records": len(batch),
-                        "row_materialize_s": round(materialize_s, 6),
-                        "duration_s": round(time.monotonic()-tick, 3)})
+            results = self.db.process_batch(batch)
+            if results is None:
+                counters["error_count"] += len(batch)
+                counters["ingest_error"] += len(batch)
+            else:
+                for result in results:
+                    _accumulate_result(result, counters, domains)
+                LOGGER.info("content_ingest.batch_done", extra={"event": "content_ingest.batch_done",
+                            "shard_id": sid, "records": len(batch),
+                            "row_materialize_s": round(materialize_s, 6),
+                            "duration_s": round(time.monotonic()-tick, 3)})
             total_bytes -= sizes.pop(sid)
             buffers.pop(sid)
             counts.pop(sid)

@@ -423,3 +423,58 @@ def test_missing_partition_recovery_preserves_transaction_retry_boundary(
     assert len(attempts) == 2 + int(disconnect_after_provisioning)
     assert len(invalidations) == int(disconnect_after_provisioning)
     assert sleep.call_count == int(disconnect_after_provisioning)
+
+
+@pytest.mark.parametrize("mode", ["content", "discovery", "dedicated"])
+@pytest.mark.parametrize("code", ["40001", "40P01"])
+def test_aborted_batch_is_counted_once_and_next_batch_commits(
+    transaction_db, tmp_path, caplog, mode, code
+):
+    from containers.scheduler_ingest.ingestor.content_ingestor.service import ContentIngestor
+
+    db, engine, sleep, _ = transaction_db
+    attempts = []
+
+    def bulk(cur, shard, items):
+        cur.execute("UPDATE tally SET value=value+1")
+        attempts.append(shard)
+        if len(attempts) <= 3:
+            raise StateError(code)
+        return [(idx, True) for idx, rec in items]
+
+    db.write_shard = bulk
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    discovery = mode != "content"
+    rows = [dict(link(), url=f"https://example.test/{i}", status="new" if discovery else "ok")
+            for i in range(2)]
+    write_records(folder, rows)
+    stats = MagicMock()
+    checkpoint = Checkpoint(tmp_path/'own.json', tmp_path/'legacy.json', tmp_path/'peer.json')
+    writer = ShardWriter(db, 0, 16, tmp_path/'locks', discovery)
+    if discovery:
+        service = DiscoveryIngestor(writer, stats, checkpoint, distinct_url_limit=1,
+                                    dedicated=mode == "dedicated")
+    else:
+        service = ContentIngestor(writer, stats, checkpoint, batch_size=1)
+    caplog.set_level("INFO")
+    service.process_folder(folder, '20261128', '0000')
+    service.close()
+    assert attempts == [1] * 4 and sleep.call_count == 2
+    assert value(engine) == 1
+    assert checkpoint.progress.seen('20261128', '0000')
+    counters = [call.kwargs['counters'] for call in stats.write.call_args_list]
+    for key in ("ingest_error", "error_count", "new_links"):
+        assert sum(c.get(key, 0) for c in counters) == 1
+    errors = [r for r in caplog.records if r.message == "ingest.batch_error"]
+    assert len(errors) == 1 and errors[0].skipped and errors[0].shard_id == 1
+    assert sum(r.message == 'ingest.shard_write' for r in caplog.records) == 1
+    assert sum(r.message.endswith('.batch_done') for r in caplog.records) == 1
+
+
+def test_writer_keeps_unknown_outcome_fatal(tmp_path):
+    db = MagicMock()
+    db.process_batch.side_effect = StateError("08007", "transaction resolution unknown")
+    writer = ShardWriter(db, 0, 16, tmp_path/'locks', True)
+    with pytest.raises(StateError, match="resolution unknown"):
+        writer.process_batch([link()])

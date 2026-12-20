@@ -188,7 +188,8 @@ class DiscoveryIngestor:
             LOGGER.exception('discovery_ingest.batch_error', extra={'event':'discovery_ingest.batch_error',
                              'shard_id':sid, 'records':len(records), 'reason':reason})
             raise
-        return sum(r is True for r in results), {
+        new_links = None if results is None else sum(r is True for r in results)
+        return new_links, {
             'shard_id': sid,
             'records': len(records),
             'input_records': pc.sum(batch['__inputs']).as_py(),
@@ -201,6 +202,10 @@ class DiscoveryIngestor:
         new_links, fields = result
         self.materialize_seconds += fields['row_materialize_s']
         fields['row_materialize_s'] = round(fields['row_materialize_s'], 6)
+        if new_links is None:
+            count = fields['records']
+            self.stats.write(source='ingestor', counters={'error_count': count, 'ingest_error': count}, domains={})
+            return
         self.stats.write(source='ingestor', counters={'new_links':new_links}, domains={})
         LOGGER.info('discovery_ingest.batch_done', extra={'event':'discovery_ingest.batch_done', **fields})
 

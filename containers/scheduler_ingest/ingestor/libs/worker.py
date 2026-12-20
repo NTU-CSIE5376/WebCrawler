@@ -15,6 +15,8 @@ from libs.ipc.jsonio import atomic_write_json
 from libs.obslog import configure
 from libs.stats.delta_writer import StatsDeltaWriter
 
+from .database import transaction_aborted
+
 LOGGER = logging.getLogger("ingestor")
 
 
@@ -54,6 +56,7 @@ class ShardWriter:
         return sid
 
     def process_batch(self, records):
+        """Return row outcomes, or None for a skipped, confirmed transaction abort."""
         if not records:
             return []
         shards = {self.validate(r) for r in records}
@@ -71,9 +74,13 @@ class ShardWriter:
             try:
                 result = self.db.process_batch(records)
             except Exception as exc:
+                skipped = transaction_aborted(exc)
                 LOGGER.error("ingest.batch_error", extra={"event": "ingest.batch_error",
                              "batch_kind": "discovery" if self.discovery else "result",
-                             "error": str(exc), "batch_size": len(records), "shard_id": sid})
+                             "error": str(exc), "batch_size": len(records), "shard_id": sid,
+                             "skipped": skipped})
+                if skipped:
+                    return None
                 raise
             finally:
                 self.db.timing_observer = None
