@@ -31,7 +31,8 @@ def main():
     reader = FolderReader(
         cfg.crawler_dir_template.format(id=router_id),
         prog,
-        cfg.interval_minutes
+        cfg.interval_minutes,
+        close_grace_minutes=cfg.folder_close_grace_minutes,
     )
 
     try:
@@ -44,7 +45,7 @@ def main():
                 prog.advance(date, time_)
                 progressed = True
             if not progressed:
-                deadline = time.monotonic() + cfg.interval_minutes * 60
+                deadline = time.monotonic() + cfg.scan_sleep_minutes * 60
                 while not stopping:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
